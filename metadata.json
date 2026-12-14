@@ -1,0 +1,6 @@
+{
+  "name": "PaySplit",
+  "description": "Automated salary allocation platform enabling users to split confirmed incoming salaries across internal wallets and external beneficiaries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
