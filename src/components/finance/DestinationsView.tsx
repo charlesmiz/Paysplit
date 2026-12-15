@@ -3,18 +3,20 @@ import {
   ArrowLeft,
   ArrowRight,
   Building,
-  Check,
-  Copy,
+  ChevronRight,
+  Edit3,
+  Pause,
+  Play,
   Plus,
   Search,
   Trash2,
   Wallet,
-  X,
 } from 'lucide-react';
 import { ApiRequestError, financeApi } from '../../lib/api-client.ts';
 import type {
   BeneficiaryDetailDTO,
   BeneficiaryDTO,
+  LedgerTransactionDTO,
   WalletDetailDTO,
   WalletDTO,
 } from '../../shared/types/domain.ts';
@@ -26,24 +28,31 @@ import {
   WALLET_ACCENT_COLORS,
   WALLET_CATEGORIES,
 } from '../../shared/utilities/format.ts';
+import { TransactionDetailModal } from './TransactionDetailModal.tsx';
 import {
   AlertBanner,
   Button,
+  IceCard,
   Input,
   Label,
+  ModalWaveHeader,
+  PaginationBar,
   Select,
   Skeleton,
   Surface,
 } from '../ui/primitives.tsx';
+import { getWalletPastelTheme } from '../ui/walletTheme.tsx';
+
+const PAGE_SIZE = 8;
 
 /**
  * Figma Destinations Module:
- * - p35: Wallets Tab
- * - p37: Create Wallet Modal
- * - p38: Wallet Detail View
- * - p48: Beneficiary Tab
- * - p50: Add Beneficiary Modal
- * - p51: Beneficiary Detail View
+ * - P35: Wallets Tab (pastel cards with striped progress bar + All Wallet Activity table)
+ * - P37: Create / Edit Wallet Modal (with ModalWaveHeader & safe delete modal)
+ * - P38: Wallet Detail View (breadcrumb, 4 IceCards, linked rules, clickable ledger)
+ * - P48: Beneficiary Tab (search, status filter, checkboxes, masked accounts, pagination)
+ * - P50: Add / Edit Beneficiary Modal (with ModalWaveHeader)
+ * - P51: Beneficiary Detail View (STRICTLY masked accountNumberMasked, linked rules, clickable history)
  */
 export function DestinationsView({
   initialWalletId,
@@ -61,20 +70,41 @@ export function DestinationsView({
   const [beneficiaries, setBeneficiaries] = React.useState<BeneficiaryDTO[]>(
     [],
   );
+  const [walletTransactions, setWalletTransactions] = React.useState<
+    LedgerTransactionDTO[]
+  >([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
-  const [search, setSearch] = React.useState('');
 
-  // Detail drill-down states (p38 / p51)
+  // Filters & pagination
+  const [walletActivityFilter, setWalletActivityFilter] = React.useState<
+    'all' | 'credit' | 'debit'
+  >('all');
+  const [walletActivityPage, setWalletActivityPage] = React.useState(1);
+
+  const [benSearch, setBenSearch] = React.useState('');
+  const [benStatusFilter, setBenStatusFilter] = React.useState<
+    'all' | 'active' | 'paused'
+  >('all');
+  const [benPage, setBenPage] = React.useState(1);
+  const [selectedBenIds, setSelectedBenIds] = React.useState<Set<string>>(
+    new Set(),
+  );
+
+  // Detail drill-down states (P38 / P51)
   const [walletDetail, setWalletDetail] =
     React.useState<WalletDetailDTO | null>(null);
   const [beneficiaryDetail, setBeneficiaryDetail] =
     React.useState<BeneficiaryDetailDTO | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
-  const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const [selectedTx, setSelectedTx] =
+    React.useState<LedgerTransactionDTO | null>(null);
 
-  // Create Wallet Modal (p37)
+  // Create / Edit Wallet Modal (P37)
   const [walletModalOpen, setWalletModalOpen] = React.useState(false);
+  const [editingWallet, setEditingWallet] = React.useState<WalletDTO | null>(
+    null,
+  );
   const [wName, setWName] = React.useState('');
   const [wCategory, setWCategory] = React.useState<string>(
     WALLET_CATEGORIES[0],
@@ -84,8 +114,16 @@ export function DestinationsView({
   const [wColor, setWColor] = React.useState<string>(WALLET_ACCENT_COLORS[0]);
   const [wSaving, setWSaving] = React.useState(false);
 
-  // Add Beneficiary Modal (p50)
+  // Safe Delete Wallet Confirmation Modal
+  const [deleteWalletTarget, setDeleteWalletTarget] =
+    React.useState<WalletDTO | null>(null);
+  const [deletingWallet, setDeletingWallet] = React.useState(false);
+
+  // Add / Edit Beneficiary Modal (P50)
   const [benModalOpen, setBenModalOpen] = React.useState(false);
+  const [editingBen, setEditingBen] = React.useState<BeneficiaryDTO | null>(
+    null,
+  );
   const [bBankName, setBBankName] = React.useState<string>(
     NIGERIAN_BANKS[0].name,
   );
@@ -102,12 +140,16 @@ export function DestinationsView({
     setLoading(true);
     setError(null);
     try {
-      const [wRes, bRes] = await Promise.all([
+      const [wRes, bRes, wTxRes] = await Promise.all([
         financeApi.listWallets(),
         financeApi.listBeneficiaries(),
+        financeApi
+          .listTransactions({ destinationType: 'wallet' })
+          .catch(() => ({ data: [] as LedgerTransactionDTO[] })),
       ]);
       setWallets(wRes.data);
       setBeneficiaries(bRes.data);
+      setWalletTransactions(wTxRes.data);
     } catch (err) {
       setError(
         err instanceof ApiRequestError
@@ -168,7 +210,34 @@ export function DestinationsView({
     }
   }, [initialWalletId, openWalletDetail]);
 
-  const handleCreateWallet = async (e: React.FormEvent) => {
+  const openCreateWalletModal = () => {
+    setEditingWallet(null);
+    setModalError(null);
+    setWName('');
+    setWCategory(WALLET_CATEGORIES[0]);
+    setWTarget('');
+    setWNoTarget(false);
+    setWColor(WALLET_ACCENT_COLORS[0]);
+    setWalletModalOpen(true);
+  };
+
+  const openEditWalletModal = (w: WalletDTO) => {
+    setEditingWallet(w);
+    setModalError(null);
+    setWName(w.name);
+    setWCategory(w.category);
+    if (w.targetAmountMinor && w.targetAmountMinor > 0) {
+      setWTarget(String(Math.round(w.targetAmountMinor / 100)));
+      setWNoTarget(false);
+    } else {
+      setWTarget('');
+      setWNoTarget(true);
+    }
+    setWColor(w.accentColor || WALLET_ACCENT_COLORS[0]);
+    setWalletModalOpen(true);
+  };
+
+  const handleSaveWallet = async (e: React.FormEvent) => {
     e.preventDefault();
     setModalError(null);
     if (!wName.trim()) {
@@ -183,82 +252,166 @@ export function DestinationsView({
     }
     setWSaving(true);
     try {
-      await financeApi.createWallet({
-        name: wName.trim(),
-        category: wCategory,
-        targetAmountNgn: targetNum,
-        accentColor: wColor,
-      });
-      setWName('');
-      setWTarget('');
-      setWNoTarget(false);
-      setWalletModalOpen(false);
-      await loadAll();
+      if (editingWallet) {
+        await financeApi.updateWallet(editingWallet.id, {
+          name: wName.trim(),
+          category: wCategory,
+          targetAmountNgn: targetNum,
+          accentColor: wColor,
+        });
+        setWalletModalOpen(false);
+        await loadAll();
+        if (walletDetail && walletDetail.wallet.id === editingWallet.id) {
+          await openWalletDetail(editingWallet.id);
+        }
+      } else {
+        await financeApi.createWallet({
+          name: wName.trim(),
+          category: wCategory,
+          targetAmountNgn: targetNum,
+          accentColor: wColor,
+        });
+        setWalletModalOpen(false);
+        await loadAll();
+      }
     } catch (err) {
       setModalError(
         err instanceof ApiRequestError
           ? err.message
-          : 'Unable to create wallet.',
+          : 'Unable to save wallet.',
       );
     } finally {
       setWSaving(false);
     }
   };
 
-  const handleCreateBeneficiary = async (e: React.FormEvent) => {
+  const confirmDeleteWallet = async () => {
+    if (!deleteWalletTarget) return;
+    setDeletingWallet(true);
+    setError(null);
+    try {
+      await financeApi.deleteWallet(deleteWalletTarget.id);
+      setDeleteWalletTarget(null);
+      setWalletDetail(null);
+      await loadAll();
+    } catch (err) {
+      setDeleteWalletTarget(null);
+      setError(
+        err instanceof ApiRequestError
+          ? err.message
+          : 'Unable to delete wallet.',
+      );
+    } finally {
+      setDeletingWallet(false);
+    }
+  };
+
+  const openCreateBeneficiaryModal = () => {
+    setEditingBen(null);
+    setModalError(null);
+    setBBankName(NIGERIAN_BANKS[0].name);
+    setBAccountNumber('');
+    setBAccountName('');
+    setBCategory(BENEFICIARY_CATEGORIES[0]);
+    setBNarration('');
+    setBenModalOpen(true);
+  };
+
+  const openEditBeneficiaryModal = (b: BeneficiaryDTO) => {
+    setEditingBen(b);
+    setModalError(null);
+    setBBankName(b.bankName);
+    setBAccountNumber('');
+    setBAccountName(b.accountName);
+    setBCategory(b.category);
+    setBNarration(b.defaultNarration ?? '');
+    setBenModalOpen(true);
+  };
+
+  const handleSaveBeneficiary = async (e: React.FormEvent) => {
     e.preventDefault();
     setModalError(null);
     const digits = bAccountNumber.replace(/\D/g, '');
-    if (digits.length !== 10) {
-      setModalError('Account number must be exactly 10 digits (Nigerian NUBAN).');
+    if (!editingBen && digits.length !== 10) {
+      setModalError(
+        'Account number must be exactly 10 digits (Nigerian NUBAN).',
+      );
+      return;
+    }
+    if (editingBen && digits.length > 0 && digits.length !== 10) {
+      setModalError(
+        'If updating account number, enter all 10 digits (Nigerian NUBAN).',
+      );
       return;
     }
     if (!bAccountName.trim()) {
-      setModalError('Enter the recipient account name.');
+      setModalError('Enter the recipient account holder name.');
       return;
     }
     const bank = NIGERIAN_BANKS.find((b) => b.name === bBankName);
     setBSaving(true);
     try {
-      await financeApi.createBeneficiary({
-        bankName: bBankName,
-        bankCode: bank?.code,
-        accountNumber: digits,
-        accountName: bAccountName.trim(),
-        category: bCategory,
-        defaultNarration: bNarration.trim() || undefined,
-      });
-      setBAccountNumber('');
-      setBAccountName('');
-      setBNarration('');
-      setBenModalOpen(false);
-      await loadAll();
+      if (editingBen) {
+        await financeApi.updateBeneficiary(editingBen.id, {
+          bankName: bBankName,
+          bankCode: bank?.code,
+          accountNumber: digits.length === 10 ? digits : undefined,
+          accountName: bAccountName.trim(),
+          category: bCategory,
+          defaultNarration: bNarration.trim() || null,
+        });
+        setBenModalOpen(false);
+        await loadAll();
+        if (
+          beneficiaryDetail &&
+          beneficiaryDetail.beneficiary.id === editingBen.id
+        ) {
+          await openBeneficiaryDetail(editingBen.id);
+        }
+      } else {
+        await financeApi.createBeneficiary({
+          bankName: bBankName,
+          bankCode: bank?.code,
+          accountNumber: digits,
+          accountName: bAccountName.trim(),
+          category: bCategory,
+          defaultNarration: bNarration.trim() || undefined,
+        });
+        setBenModalOpen(false);
+        await loadAll();
+      }
     } catch (err) {
       setModalError(
         err instanceof ApiRequestError
           ? err.message
-          : 'Unable to add beneficiary.',
+          : 'Unable to save beneficiary.',
       );
     } finally {
       setBSaving(false);
     }
   };
 
-  const handleDeleteWallet = async (walletId: string) => {
+  const handleToggleBeneficiaryStatus = async (b: BeneficiaryDTO) => {
+    setError(null);
     try {
-      await financeApi.deleteWallet(walletId);
-      setWalletDetail(null);
+      await financeApi.updateBeneficiary(b.id, {
+        status: b.status === 'active' ? 'paused' : 'active',
+      });
       await loadAll();
+      if (beneficiaryDetail && beneficiaryDetail.beneficiary.id === b.id) {
+        await openBeneficiaryDetail(b.id);
+      }
     } catch (err) {
       setError(
         err instanceof ApiRequestError
           ? err.message
-          : 'Unable to delete wallet.',
+          : 'Unable to update beneficiary status.',
       );
     }
   };
 
   const handleDeleteBeneficiary = async (id: string) => {
+    setError(null);
     try {
       await financeApi.deleteBeneficiary(id);
       setBeneficiaryDetail(null);
@@ -272,654 +425,100 @@ export function DestinationsView({
     }
   };
 
-  const copyText = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedId(key);
-      setTimeout(() => setCopiedId(null), 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
-  };
+  // Filtered Wallet Activity (P35)
+  const filteredWalletActivity = walletTransactions.filter((tx) => {
+    if (walletActivityFilter === 'all') return true;
+    return tx.direction === walletActivityFilter;
+  });
+  const walletActivityTotalPages = Math.max(
+    1,
+    Math.ceil(filteredWalletActivity.length / PAGE_SIZE),
+  );
+  const pagedWalletActivity = filteredWalletActivity.slice(
+    (walletActivityPage - 1) * PAGE_SIZE,
+    walletActivityPage * PAGE_SIZE,
+  );
 
-  // =========================================================================
-  // Figma p38: Wallet Detail View
-  // =========================================================================
-  if (walletDetail) {
-    const w = walletDetail.wallet;
-    const goalPct =
-      w.targetAmountMinor && w.targetAmountMinor > 0
-        ? Math.min(100, Math.round((w.balanceMinor / w.targetAmountMinor) * 100))
-        : null;
-
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <button
-              type="button"
-              onClick={() => setWalletDetail(null)}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Back to Destinations</span>
-            </button>
-            <h1 className="font-display text-2xl font-bold text-slate-900 flex items-center gap-2.5">
-              <span
-                className="h-3.5 w-3.5 rounded-full"
-                style={{ backgroundColor: w.accentColor }}
-              />
-              <span>{w.name}</span>
-            </h1>
-            <p className="text-xs text-slate-500">
-              {w.category} · Created {formatShortDate(w.createdAt)}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => onNavigate('/split-rules')}
-            >
-              Reconfigure Rule
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="border-red-200 text-red-600 hover:bg-red-50"
-              onClick={() => void handleDeleteWallet(w.id)}
-            >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Delete</span>
-            </Button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <Surface className="p-5">
-            <p className="text-xs font-medium text-slate-500">
-              Available Balance
-            </p>
-            <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
-              {formatNgnFromMinor(w.balanceMinor)}
-            </p>
-          </Surface>
-          <Surface className="p-5">
-            <p className="text-xs font-medium text-slate-500">
-              Total Allocated
-            </p>
-            <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
-              {formatNgnFromMinor(walletDetail.totalAllocatedMinor)}
-            </p>
-          </Surface>
-          <Surface className="p-5">
-            <p className="text-xs font-medium text-slate-500">
-              Total Moved Out
-            </p>
-            <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
-              {formatNgnFromMinor(walletDetail.totalMovedOutMinor)}
-            </p>
-          </Surface>
-          <Surface className="p-5">
-            <p className="text-xs font-medium text-slate-500">
-              Goal Progress Target
-            </p>
-            <p className="mt-2 font-display text-xl font-bold text-slate-900 tabular-nums">
-              {w.targetAmountMinor
-                ? formatNgnFromMinor(w.targetAmountMinor)
-                : 'No Target'}
-            </p>
-            {goalPct !== null && (
-              <div className="mt-2 h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                <div
-                  className="h-full rounded-full"
-                  style={{
-                    width: `${goalPct}%`,
-                    backgroundColor: w.accentColor,
-                  }}
-                />
-              </div>
-            )}
-          </Surface>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <Surface className="p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Linked Split Rules
-              </h2>
-              <button
-                type="button"
-                onClick={() => onNavigate('/split-rules')}
-                className="text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-              >
-                Manage
-              </button>
-            </div>
-            {walletDetail.linkedRules.length === 0 ? (
-              <p className="text-xs text-slate-500">
-                No split rules linked to this wallet yet.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {walletDetail.linkedRules.map((r) => (
-                  <div
-                    key={r.id}
-                    className="rounded-xl border border-slate-200 p-3.5 text-xs"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900">
-                        {r.name}
-                      </span>
-                      <span className="rounded-full bg-slate-100 px-2 py-0.5 capitalize text-slate-700">
-                        {r.status}
-                      </span>
-                    </div>
-                    <p className="mt-1 font-mono text-slate-600">
-                      {r.allocationMethod === 'percentage'
-                        ? `${(r.allocationValue / 100).toFixed(2)}% of salary`
-                        : `${formatNgnFromMinor(r.allocationValue)} fixed`}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            )}
-          </Surface>
-
-          <Surface className="lg:col-span-2 overflow-hidden">
-            <div className="border-b border-slate-200 px-6 py-4">
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Wallet Transaction History
-              </h2>
-            </div>
-            {walletDetail.transactions.length === 0 ? (
-              <div className="p-10 text-center text-xs text-slate-500">
-                No wallet allocations or withdrawals recorded yet.
-              </div>
-            ) : (
-              <table className="w-full text-left text-sm">
-                <tbody className="divide-y divide-slate-100">
-                  {walletDetail.transactions.map((tx) => (
-                    <tr key={tx.id}>
-                      <td className="py-3 px-6">
-                        <p className="font-medium text-slate-900">
-                          {tx.category}
-                        </p>
-                        <p className="font-mono text-xs text-slate-500">
-                          {tx.reference}
-                        </p>
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-500">
-                        {formatShortDate(tx.occurredAt)}
-                      </td>
-                      <td className="py-3 px-6 text-right font-mono font-semibold tabular-nums">
-                        {formatNgnFromMinor(tx.amountMinor, {
-                          showSign: true,
-                          direction: tx.direction,
-                        })}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </Surface>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
-  // Figma p51: Beneficiary Detail View
-  // =========================================================================
-  if (beneficiaryDetail) {
-    const b = beneficiaryDetail.beneficiary;
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <button
-              type="button"
-              onClick={() => setBeneficiaryDetail(null)}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Back to Destinations</span>
-            </button>
-            <h1 className="font-display text-2xl font-bold text-slate-900">
-              {b.accountName}
-            </h1>
-            <p className="text-xs text-slate-500">
-              {b.bankName} · {b.category}
-            </p>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            className="border-red-200 text-red-600 hover:bg-red-50"
-            onClick={() => void handleDeleteBeneficiary(b.id)}
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Remove Beneficiary</span>
-          </Button>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="space-y-4">
-            <Surface className="p-5">
-              <p className="text-xs font-medium text-slate-500">
-                Total Allocated
-              </p>
-              <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
-                {formatNgnFromMinor(beneficiaryDetail.totalAllocatedMinor)}
-              </p>
-            </Surface>
-
-            <Surface className="p-5 space-y-3">
-              <h2 className="font-display text-sm font-bold text-slate-900">
-                Bank Account Details
-              </h2>
-              <dl className="space-y-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-500">Account Number</dt>
-                  <dd className="flex items-center gap-1.5 font-mono font-semibold text-slate-900">
-                    <span>{b.accountNumber}</span>
-                    <button
-                      type="button"
-                      onClick={() => void copyText(b.id, b.accountNumber)}
-                      className="rounded p-1 hover:bg-slate-100 cursor-pointer"
-                      aria-label="Copy account number"
-                    >
-                      {copiedId === b.id ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5 text-slate-500" />
-                      )}
-                    </button>
-                  </dd>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-500">Account Name</dt>
-                  <dd className="font-semibold text-slate-900">
-                    {b.accountName}
-                  </dd>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-500">Bank Name</dt>
-                  <dd className="font-medium text-slate-800">{b.bankName}</dd>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-500">Category</dt>
-                  <dd className="font-medium text-slate-800">{b.category}</dd>
-                </div>
-                {b.defaultNarration && (
-                  <div className="flex items-center justify-between gap-2">
-                    <dt className="text-slate-500">Narration</dt>
-                    <dd className="text-slate-700">{b.defaultNarration}</dd>
-                  </div>
-                )}
-              </dl>
-            </Surface>
-          </div>
-
-          <Surface className="lg:col-span-2 overflow-hidden">
-            <div className="border-b border-slate-200 px-6 py-4">
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Transfer History
-              </h2>
-            </div>
-            {beneficiaryDetail.transactions.length === 0 ? (
-              <div className="p-10 text-center text-xs text-slate-500">
-                No payouts sent to this beneficiary yet.
-              </div>
-            ) : (
-              <table className="w-full text-left text-sm">
-                <tbody className="divide-y divide-slate-100">
-                  {beneficiaryDetail.transactions.map((tx) => (
-                    <tr key={tx.id}>
-                      <td className="py-3 px-6 font-mono text-xs text-slate-700">
-                        {tx.reference}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-500">
-                        {formatShortDate(tx.occurredAt)}
-                      </td>
-                      <td className="py-3 px-6 text-right font-mono font-semibold tabular-nums">
-                        {formatNgnFromMinor(tx.amountMinor)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </Surface>
-        </div>
-      </div>
-    );
-  }
-
+  // Filtered Beneficiaries (P48)
   const filteredBeneficiaries = beneficiaries.filter((b) => {
-    if (!search.trim()) return true;
-    const q = search.trim().toLowerCase();
+    const matchesStatus =
+      benStatusFilter === 'all' ? true : b.status === benStatusFilter;
+    if (!matchesStatus) return false;
+    if (!benSearch.trim()) return true;
+    const q = benSearch.trim().toLowerCase();
     return (
       b.accountName.toLowerCase().includes(q) ||
       b.bankName.toLowerCase().includes(q) ||
       b.category.toLowerCase().includes(q)
     );
   });
+  const benTotalPages = Math.max(
+    1,
+    Math.ceil(filteredBeneficiaries.length / PAGE_SIZE),
+  );
+  const pagedBeneficiaries = filteredBeneficiaries.slice(
+    (benPage - 1) * PAGE_SIZE,
+    benPage * PAGE_SIZE,
+  );
 
-  return (
-    <div className="space-y-6">
-      {/* Header + Wallets / Beneficiary Toggle (Figma p35 & p48) */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-            Destinations
-          </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Manage internal savings wallets and external Nigerian bank
-            beneficiaries for your salary splits.
-          </p>
-        </div>
+  const allBensOnPageSelected =
+    pagedBeneficiaries.length > 0 &&
+    pagedBeneficiaries.every((b) => selectedBenIds.has(b.id));
 
-        <div className="flex items-center gap-3">
-          <div className="inline-flex rounded-xl bg-slate-200/70 p-1">
-            <button
-              type="button"
-              onClick={() => setActiveTab('wallets')}
-              className={`rounded-lg px-4 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
-                activeTab === 'wallets'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Wallets ({wallets.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('beneficiaries')}
-              className={`rounded-lg px-4 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
-                activeTab === 'beneficiaries'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Beneficiaries ({beneficiaries.length})
-            </button>
-          </div>
+  const toggleAllBensOnPage = () => {
+    setSelectedBenIds((prev) => {
+      const next = new Set(prev);
+      if (allBensOnPageSelected) {
+        for (const b of pagedBeneficiaries) next.delete(b.id);
+      } else {
+        for (const b of pagedBeneficiaries) next.add(b.id);
+      }
+      return next;
+    });
+  };
 
-          {activeTab === 'wallets' ? (
-            <Button
-              size="sm"
-              onClick={() => {
-                setModalError(null);
-                setWalletModalOpen(true);
-              }}
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Create Wallet</span>
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              onClick={() => {
-                setModalError(null);
-                setBenModalOpen(true);
-              }}
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Add Beneficiary</span>
-            </Button>
-          )}
-        </div>
-      </div>
+  const toggleBenRow = (id: string) => {
+    setSelectedBenIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
-      {error && <AlertBanner tone="error">{error}</AlertBanner>}
+  // =========================================================================
+  // Modals shared across list + detail views
+  // =========================================================================
+  const renderModals = () => (
+    <>
+      <TransactionDetailModal
+        transaction={selectedTx}
+        onClose={() => setSelectedTx(null)}
+      />
 
-      {detailLoading && <Skeleton className="h-24 w-full rounded-xl" />}
-
-      {activeTab === 'wallets' ? (
-        loading ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-            <Skeleton className="h-44 rounded-xl" />
-            <Skeleton className="h-44 rounded-xl" />
-            <Skeleton className="h-44 rounded-xl" />
-          </div>
-        ) : wallets.length === 0 ? (
-          <Surface className="p-12 text-center">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
-              <Wallet className="h-6 w-6" aria-hidden="true" />
-            </div>
-            <h2 className="mt-4 font-display text-lg font-bold text-slate-900">
-              No wallets created yet
-            </h2>
-            <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
-              Create dedicated internal wallets for rent, emergency funds, or
-              savings goals and link them to automated split rules.
-            </p>
-            <Button
-              className="mt-5"
-              onClick={() => {
-                setModalError(null);
-                setWalletModalOpen(true);
-              }}
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Create Your First Wallet</span>
-            </Button>
-          </Surface>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {wallets.map((w) => {
-              const pct =
-                w.targetAmountMinor && w.targetAmountMinor > 0
-                  ? Math.min(
-                      100,
-                      Math.round((w.balanceMinor / w.targetAmountMinor) * 100),
-                    )
-                  : null;
-              return (
-                <Surface
-                  key={w.id}
-                  className="p-6 flex flex-col justify-between hover:border-blue-300 transition-colors"
-                >
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <span
-                        className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-white"
-                        style={{ backgroundColor: w.accentColor }}
-                      >
-                        <Wallet className="h-4 w-4" aria-hidden="true" />
-                      </span>
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600">
-                        {w.category}
-                      </span>
-                    </div>
-
-                    <h3 className="mt-4 font-display text-lg font-bold text-slate-900">
-                      {w.name}
-                    </h3>
-                    <p className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-                      {formatNgnFromMinor(w.balanceMinor)}
-                    </p>
-
-                    {w.targetAmountMinor ? (
-                      <div className="mt-4">
-                        <div className="flex items-center justify-between text-xs text-slate-500">
-                          <span>Goal Progress</span>
-                          <span className="font-mono font-semibold text-slate-700">
-                            {pct ?? 0}%
-                          </span>
-                        </div>
-                        <div className="mt-1.5 h-2 w-full rounded-full bg-slate-100 overflow-hidden">
-                          <div
-                            className="h-full rounded-full"
-                            style={{
-                              width: `${pct ?? 0}%`,
-                              backgroundColor: w.accentColor,
-                            }}
-                          />
-                        </div>
-                        <p className="mt-1 text-[11px] text-slate-500">
-                          Target: {formatNgnFromMinor(w.targetAmountMinor)}
-                        </p>
-                      </div>
-                    ) : (
-                      <p className="mt-3 text-xs text-slate-500">
-                        No target amount set · {w.linkedRulesCount} linked rule
-                        {w.linkedRulesCount === 1 ? '' : 's'}
-                      </p>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => void openWalletDetail(w.id)}
-                    className="mt-5 pt-3.5 border-t border-slate-100 inline-flex items-center justify-between text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-                  >
-                    <span>View wallet</span>
-                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </Surface>
-              );
-            })}
-          </div>
-        )
-      ) : (
-        /* Figma p48: Beneficiary Table Tab */
-        <Surface className="overflow-hidden">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 p-4 sm:px-6">
-            <div className="relative flex-1 max-w-sm">
-              <Search
-                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
-                aria-hidden="true"
-              />
-              <Input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search beneficiaries by name, bank, or category..."
-                className="h-9 pl-9 text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
-                  <th className="py-3 px-6">Recipient / Entity</th>
-                  <th className="py-3 px-4">Bank Name</th>
-                  <th className="py-3 px-4">Account Number</th>
-                  <th className="py-3 px-4">Category</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-6 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {loading ? (
-                  <tr>
-                    <td colSpan={6} className="p-6">
-                      <Skeleton className="h-10 w-full" />
-                    </td>
-                  </tr>
-                ) : filteredBeneficiaries.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-14 px-6 text-center">
-                      <Building
-                        className="mx-auto h-8 w-8 text-slate-300"
-                        aria-hidden="true"
-                      />
-                      <p className="mt-3 text-sm font-semibold text-slate-700">
-                        No saved beneficiaries yet
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        Add Nigerian bank recipients to route part of your
-                        salary automatically.
-                      </p>
-                    </td>
-                  </tr>
-                ) : (
-                  filteredBeneficiaries.map((b) => (
-                    <tr
-                      key={b.id}
-                      className="hover:bg-blue-50/30 transition-colors"
-                    >
-                      <td className="py-3.5 px-6 font-semibold text-slate-900">
-                        {b.accountName}
-                      </td>
-                      <td className="py-3.5 px-4 text-xs text-slate-700">
-                        {b.bankName}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono text-xs text-slate-600 tabular-nums">
-                        {b.accountNumberMasked}
-                      </td>
-                      <td className="py-3.5 px-4 text-xs text-slate-600">
-                        {b.category}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <span
-                          className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold capitalize ${
-                            b.status === 'active'
-                              ? 'bg-emerald-50 text-emerald-700'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {b.status}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-6 text-right">
-                        <div className="inline-flex items-center gap-3">
-                          <button
-                            type="button"
-                            onClick={() => void openBeneficiaryDetail(b.id)}
-                            className="text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-                          >
-                            View
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteBeneficiary(b.id)}
-                            className="text-xs font-semibold text-red-600 hover:text-red-700 cursor-pointer"
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Surface>
-      )}
-
-      {/* Figma p37: Create New Wallet Modal */}
+      {/* Figma P37: Create / Edit Wallet Modal */}
       {walletModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/70 p-4 backdrop-blur-[3px]"
           onClick={() => setWalletModalOpen(false)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+            className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
-            aria-label="Create New Wallet"
+            aria-label={editingWallet ? 'Edit Wallet' : 'Create New Wallet'}
           >
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-lg font-bold text-slate-900">
-                Create New Wallet
-              </h2>
-              <button
-                type="button"
-                onClick={() => setWalletModalOpen(false)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateWallet} className="mt-5 space-y-4">
+            <ModalWaveHeader
+              title={editingWallet ? 'Edit Wallet' : 'Create New Wallet'}
+              subtitle={
+                editingWallet
+                  ? 'Update wallet name, savings category, target amount, or accent color.'
+                  : 'Create an internal PaySplit wallet for automated salary allocations.'
+              }
+              onClose={() => setWalletModalOpen(false)}
+            />
+            <form onSubmit={handleSaveWallet} className="p-6 space-y-4">
               {modalError && <AlertBanner tone="error">{modalError}</AlertBanner>}
               <div>
                 <Label htmlFor="dest-w-name">Wallet Name</Label>
@@ -960,11 +559,12 @@ export function DestinationsView({
                   placeholder="1000000"
                   className="mt-1.5 font-mono"
                 />
-                <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={wNoTarget}
                     onChange={(e) => setWNoTarget(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-[#37537A] dark:bg-[#0B1424] text-[#2DA9F8] focus:ring-[#2DA9F8]"
                   />
                   <span>No Targeted Amount</span>
                 </label>
@@ -977,9 +577,9 @@ export function DestinationsView({
                       key={color}
                       type="button"
                       onClick={() => setWColor(color)}
-                      className={`h-7 w-7 rounded-full cursor-pointer ${
+                      className={`h-7 w-7 rounded-full cursor-pointer transition-transform ${
                         wColor === color
-                          ? 'ring-2 ring-offset-2 ring-slate-900'
+                          ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white dark:ring-offset-[#0F1A2B] scale-105'
                           : ''
                       }`}
                       style={{ backgroundColor: color }}
@@ -988,7 +588,7 @@ export function DestinationsView({
                   ))}
                 </div>
               </div>
-              <div className="pt-2 flex justify-end gap-2">
+              <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex justify-end gap-2">
                 <Button
                   type="button"
                   variant="outline"
@@ -1003,7 +603,7 @@ export function DestinationsView({
                   isLoading={wSaving}
                   loadingLabel="Saving..."
                 >
-                  Save Wallet
+                  {editingWallet ? 'Save Changes' : 'Save Wallet'}
                 </Button>
               </div>
             </form>
@@ -1011,32 +611,90 @@ export function DestinationsView({
         </div>
       )}
 
-      {/* Figma p50: Add Beneficiary Modal */}
-      {benModalOpen && (
+      {/* Safe Delete Wallet Confirmation Modal */}
+      {deleteWalletTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[2px]"
-          onClick={() => setBenModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/70 p-4 backdrop-blur-[3px]"
+          onClick={() => setDeleteWalletTarget(null)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+            className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
-            aria-label="Add Beneficiary"
+            aria-label="Delete Wallet Confirmation"
           >
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-lg font-bold text-slate-900">
-                Add Beneficiary
-              </h2>
-              <button
-                type="button"
-                onClick={() => setBenModalOpen(false)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
+            <ModalWaveHeader
+              title="Delete Wallet"
+              subtitle={`Review impact before removing "${deleteWalletTarget.name}".`}
+              onClose={() => setDeleteWalletTarget(null)}
+            />
+            <div className="p-6 space-y-4">
+              {deleteWalletTarget.balanceMinor > 0 ? (
+                <AlertBanner tone="warning" title="Wallet has an active balance">
+                  This wallet currently holds{' '}
+                  <span className="font-mono font-semibold">
+                    {formatNgnFromMinor(deleteWalletTarget.balanceMinor)}
+                  </span>
+                  . Funded wallets cannot be deleted while funds remain in the
+                  ledger.
+                </AlertBanner>
+              ) : (
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Are you sure you want to delete{' '}
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    {deleteWalletTarget.name}
+                  </span>
+                  ? Its current balance is{' '}
+                  <span className="font-mono font-semibold">₦0.00</span>. Any
+                  split rules referencing it should be updated or removed first.
+                </p>
+              )}
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-[#1E304A]">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDeleteWalletTarget(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  disabled={deleteWalletTarget.balanceMinor > 0}
+                  isLoading={deletingWallet}
+                  loadingLabel="Deleting..."
+                  onClick={() => void confirmDeleteWallet()}
+                >
+                  Confirm Delete
+                </Button>
+              </div>
             </div>
-            <form onSubmit={handleCreateBeneficiary} className="mt-5 space-y-4">
+          </div>
+        </div>
+      )}
+
+      {/* Figma P50: Add / Edit Beneficiary Modal */}
+      {benModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/70 p-4 backdrop-blur-[3px]"
+          onClick={() => setBenModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingBen ? 'Edit Beneficiary' : 'Add Beneficiary'}
+          >
+            <ModalWaveHeader
+              title={editingBen ? 'Edit Beneficiary' : 'Add Beneficiary'}
+              subtitle="Enter the recipient's Nigerian bank details and exact account holder name."
+              onClose={() => setBenModalOpen(false)}
+            />
+            <form onSubmit={handleSaveBeneficiary} className="p-6 space-y-4">
               {modalError && <AlertBanner tone="error">{modalError}</AlertBanner>}
               <div>
                 <Label htmlFor="ben-bank">Bank Name</Label>
@@ -1054,7 +712,11 @@ export function DestinationsView({
                 </Select>
               </div>
               <div>
-                <Label htmlFor="ben-acct-num">Account Number (10 Digits)</Label>
+                <Label htmlFor="ben-acct-num">
+                  {editingBen
+                    ? `New Account Number (leave blank to keep ${editingBen.accountNumberMasked})`
+                    : 'Account Number (10 Digits)'}
+                </Label>
                 <Input
                   id="ben-acct-num"
                   value={bAccountNumber}
@@ -1063,14 +725,16 @@ export function DestinationsView({
                       e.target.value.replace(/\D/g, '').slice(0, 10),
                     )
                   }
-                  placeholder="0123456789"
+                  placeholder={
+                    editingBen ? editingBen.accountNumberMasked : '0123456789'
+                  }
                   inputMode="numeric"
                   className="mt-1.5 font-mono tabular-nums"
-                  required
+                  required={!editingBen}
                 />
               </div>
               <div>
-                <Label htmlFor="ben-acct-name">Recipient Account Name</Label>
+                <Label htmlFor="ben-acct-name">Account Holder Name</Label>
                 <Input
                   id="ben-acct-name"
                   value={bAccountName}
@@ -1079,6 +743,10 @@ export function DestinationsView({
                   className="mt-1.5"
                   required
                 />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Account name is independently verified with the destination
+                  bank prior to external payout release.
+                </p>
               </div>
               <div>
                 <Label htmlFor="ben-cat">Select Category</Label>
@@ -1107,7 +775,7 @@ export function DestinationsView({
                   className="mt-1.5"
                 />
               </div>
-              <div className="pt-2 flex justify-end gap-2">
+              <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex justify-end gap-2">
                 <Button
                   type="button"
                   variant="outline"
@@ -1122,13 +790,982 @@ export function DestinationsView({
                   isLoading={bSaving}
                   loadingLabel="Saving..."
                 >
-                  Save Beneficiary
+                  {editingBen ? 'Save Changes' : 'Save Beneficiary'}
                 </Button>
               </div>
             </form>
           </div>
         </div>
       )}
+    </>
+  );
+
+  // =========================================================================
+  // Figma P38: Wallet Detail View
+  // =========================================================================
+  if (walletDetail) {
+    const w = walletDetail.wallet;
+    const goalPct =
+      w.targetAmountMinor && w.targetAmountMinor > 0
+        ? Math.min(100, Math.round((w.balanceMinor / w.targetAmountMinor) * 100))
+        : null;
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1.5">
+            <nav
+              aria-label="Breadcrumb"
+              className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+            >
+              <button
+                type="button"
+                onClick={() => onNavigate('/dashboard')}
+                className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Dashboard
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+              <button
+                type="button"
+                onClick={() => setWalletDetail(null)}
+                className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Destinations
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+              <span className="font-medium text-slate-800 dark:text-slate-200">{w.name}</span>
+            </nav>
+
+            <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white flex items-center gap-2.5">
+              <span
+                className="h-3.5 w-3.5 rounded-full"
+                style={{ backgroundColor: w.accentColor }}
+              />
+              <span>{w.name}</span>
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {w.category} · Created {formatShortDate(w.createdAt)}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setWalletDetail(null)}
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Back</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => openEditWalletModal(w)}
+            >
+              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Edit Wallet</span>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => onNavigate('/split-rules')}
+            >
+              Reconfigure Rule
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-red-200 dark:border-red-900/70 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+              onClick={() => setDeleteWalletTarget(w)}
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Delete</span>
+            </Button>
+          </div>
+        </div>
+
+        {error && <AlertBanner tone="error">{error}</AlertBanner>}
+
+        {/* 4 IceCard KPIs */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <IceCard>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Available Balance
+            </p>
+            <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatNgnFromMinor(w.balanceMinor)}
+            </p>
+          </IceCard>
+          <IceCard>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Total Allocated
+            </p>
+            <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatNgnFromMinor(walletDetail.totalAllocatedMinor)}
+            </p>
+          </IceCard>
+          <IceCard>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Total Moved Out
+            </p>
+            <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatNgnFromMinor(walletDetail.totalMovedOutMinor)}
+            </p>
+          </IceCard>
+          <IceCard>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Goal Progress Target
+            </p>
+            <p className="mt-2 font-display text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+              {w.targetAmountMinor
+                ? formatNgnFromMinor(w.targetAmountMinor)
+                : 'No Target'}
+            </p>
+            {goalPct !== null && (
+              <div className="mt-2.5">
+                <div className="h-2 w-full rounded-full bg-white/80 dark:bg-[#0B1424] overflow-hidden">
+                  <div
+                    className="h-full rounded-full paysplit-striped-bar"
+                    style={{ width: `${Math.max(goalPct, 4)}%` }}
+                  />
+                </div>
+                <p className="mt-1 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                  {goalPct}% attained
+                </p>
+              </div>
+            )}
+          </IceCard>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <Surface className="p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Linked Split Rules
+              </h2>
+              <button
+                type="button"
+                onClick={() => onNavigate('/split-rules')}
+                className="text-xs font-semibold text-[#1897EB] hover:text-[#0F84D4] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
+              >
+                Manage
+              </button>
+            </div>
+            {walletDetail.linkedRules.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                No split rules linked to this wallet yet.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {walletDetail.linkedRules.map((r) => (
+                  <div
+                    key={r.id}
+                    className="rounded-xl border border-slate-200 dark:border-[#22344D] p-3.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-white">
+                        {r.name}
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 capitalize font-semibold ${
+                          r.status === 'active'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {r.status}
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-slate-600 dark:text-slate-300">
+                      {r.allocationMethod === 'percentage'
+                        ? `${(r.allocationValue / 100).toFixed(2)}% of salary`
+                        : `${formatNgnFromMinor(r.allocationValue)} fixed`}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Surface>
+
+          <Surface className="lg:col-span-2 overflow-hidden">
+            <div className="border-b border-slate-200 dark:border-[#22344D] px-6 py-4">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Wallet Transaction History
+              </h2>
+            </div>
+            {walletDetail.transactions.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                No wallet allocations or withdrawals recorded yet.
+              </div>
+            ) : (
+              <table className="w-full text-left text-sm">
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A]">
+                  {walletDetail.transactions.map((tx) => (
+                    <tr
+                      key={tx.id}
+                      onClick={() => setSelectedTx(tx)}
+                      className="hover:bg-[#EDF6FF]/50 dark:hover:bg-[#15253D] transition-colors cursor-pointer"
+                    >
+                      <td className="py-3.5 px-6">
+                        <p className="font-semibold text-slate-900 dark:text-white">
+                          {tx.category}
+                        </p>
+                        <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                          {tx.reference}
+                        </p>
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatShortDate(tx.occurredAt)}
+                      </td>
+                      <td
+                        className={`py-3.5 px-6 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                          tx.direction === 'credit'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {formatNgnFromMinor(tx.amountMinor, {
+                          showSign: true,
+                          direction: tx.direction,
+                        })}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Surface>
+        </div>
+
+        {renderModals()}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // Figma P51: Beneficiary Detail View (STRICTLY MASKED ACCOUNT NUMBER)
+  // =========================================================================
+  if (beneficiaryDetail) {
+    const b = beneficiaryDetail.beneficiary;
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1.5">
+            <nav
+              aria-label="Breadcrumb"
+              className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+            >
+              <button
+                type="button"
+                onClick={() => onNavigate('/dashboard')}
+                className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Dashboard
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+              <button
+                type="button"
+                onClick={() => setBeneficiaryDetail(null)}
+                className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Destinations
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                {b.accountName}
+              </span>
+            </nav>
+
+            <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
+              {b.accountName}
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {b.bankName} · {b.category} ·{' '}
+              <span className="capitalize font-semibold">{b.status}</span>
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setBeneficiaryDetail(null)}
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Back</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => openEditBeneficiaryModal(b)}
+            >
+              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Edit</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleToggleBeneficiaryStatus(b)}
+            >
+              {b.status === 'active' ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Resume</span>
+                </>
+              )}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-red-200 dark:border-red-900/70 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+              onClick={() => void handleDeleteBeneficiary(b.id)}
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Remove</span>
+            </Button>
+          </div>
+        </div>
+
+        {error && <AlertBanner tone="error">{error}</AlertBanner>}
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="space-y-4">
+            <IceCard>
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Total Allocated
+              </p>
+              <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+                {formatNgnFromMinor(beneficiaryDetail.totalAllocatedMinor)}
+              </p>
+            </IceCard>
+
+            <Surface className="p-5 space-y-3">
+              <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Bank Account Details
+              </h2>
+              <dl className="space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Account Number</dt>
+                  <dd className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                    {b.accountNumberMasked}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Account Name</dt>
+                  <dd className="font-semibold text-slate-900 dark:text-white">
+                    {b.accountName}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Bank Name</dt>
+                  <dd className="font-medium text-slate-800 dark:text-slate-200">{b.bankName}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Category</dt>
+                  <dd className="font-medium text-slate-800 dark:text-slate-200">{b.category}</dd>
+                </div>
+                {b.defaultNarration && (
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400">Narration</dt>
+                    <dd className="text-slate-700 dark:text-slate-300">{b.defaultNarration}</dd>
+                  </div>
+                )}
+              </dl>
+            </Surface>
+
+            {/* Figma P51: Linked Split Rules Card */}
+            <Surface className="p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Linked Split Rules
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/split-rules')}
+                  className="text-xs font-semibold text-[#1897EB] hover:text-[#0F84D4] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
+                >
+                  Reconfigure Rule
+                </button>
+              </div>
+              {beneficiaryDetail.linkedRules.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  No split rules currently route to this beneficiary.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {beneficiaryDetail.linkedRules.map((r) => (
+                    <div
+                      key={r.id}
+                      className="rounded-xl border border-slate-200 dark:border-[#22344D] p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {r.name}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 capitalize font-semibold ${
+                            r.status === 'active'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {r.status}
+                        </span>
+                      </div>
+                      <p className="mt-1 font-mono text-slate-600 dark:text-slate-300">
+                        Priority #{r.priority} ·{' '}
+                        {r.allocationMethod === 'percentage'
+                          ? `${(r.allocationValue / 100).toFixed(2)}% of salary`
+                          : `${formatNgnFromMinor(r.allocationValue)} fixed`}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Surface>
+          </div>
+
+          <Surface className="lg:col-span-2 overflow-hidden">
+            <div className="border-b border-slate-200 dark:border-[#22344D] px-6 py-4">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Transfer &amp; Reservation History
+              </h2>
+            </div>
+            {beneficiaryDetail.transactions.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                No payouts or reservations recorded for this beneficiary yet.
+              </div>
+            ) : (
+              <table className="w-full text-left text-sm">
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A]">
+                  {beneficiaryDetail.transactions.map((tx) => (
+                    <tr
+                      key={tx.id}
+                      onClick={() => setSelectedTx(tx)}
+                      className="hover:bg-[#EDF6FF]/50 dark:hover:bg-[#15253D] transition-colors cursor-pointer"
+                    >
+                      <td className="py-3.5 px-6 font-mono text-xs text-slate-700 dark:text-slate-300">
+                        {tx.reference}
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatShortDate(tx.occurredAt)}
+                      </td>
+                      <td className="py-3.5 px-6 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                        {formatNgnFromMinor(tx.amountMinor)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Surface>
+        </div>
+
+        {renderModals()}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Breadcrumb + Header + Wallets / Beneficiary Toggle (Figma P35 & P48) */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <nav
+            aria-label="Breadcrumb"
+            className="mb-1.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+          >
+            <button
+              type="button"
+              onClick={() => onNavigate('/dashboard')}
+              className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              Dashboard
+            </button>
+            <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+            <span className="font-medium text-slate-800 dark:text-slate-200">Destinations</span>
+          </nav>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Destinations
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            Manage internal savings wallets and external Nigerian bank
+            beneficiaries for your salary splits.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex rounded-xl bg-slate-200/75 dark:bg-[#152338] p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('wallets')}
+              className={`rounded-lg px-4 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                activeTab === 'wallets'
+                  ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Wallets ({wallets.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('beneficiaries')}
+              className={`rounded-lg px-4 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                activeTab === 'beneficiaries'
+                  ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Beneficiaries ({beneficiaries.length})
+            </button>
+          </div>
+
+          {activeTab === 'wallets' ? (
+            <Button size="sm" onClick={openCreateWalletModal}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Create Wallet</span>
+            </Button>
+          ) : (
+            <Button size="sm" onClick={openCreateBeneficiaryModal}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Add Beneficiary</span>
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {error && <AlertBanner tone="error">{error}</AlertBanner>}
+
+      {detailLoading && <Skeleton className="h-24 w-full rounded-xl" />}
+
+      {activeTab === 'wallets' ? (
+        <div className="space-y-6">
+          {loading ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+              <Skeleton className="h-48 rounded-2xl" />
+              <Skeleton className="h-48 rounded-2xl" />
+              <Skeleton className="h-48 rounded-2xl" />
+            </div>
+          ) : wallets.length === 0 ? (
+            <Surface className="p-12 text-center">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#EDF6FF] dark:bg-[#132944] text-[#1897EB] dark:text-[#55BCFB]">
+                <Wallet className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <h2 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
+                No wallets created yet
+              </h2>
+              <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto">
+                Create dedicated internal wallets for rent, emergency funds, or
+                savings goals and link them to automated split rules.
+              </p>
+              <Button className="mt-5" onClick={openCreateWalletModal}>
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>Create Your First Wallet</span>
+              </Button>
+            </Surface>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {wallets.map((w) => {
+                const theme = getWalletPastelTheme(w.accentColor);
+                const pct =
+                  w.targetAmountMinor && w.targetAmountMinor > 0
+                    ? Math.min(
+                        100,
+                        Math.round(
+                          (w.balanceMinor / w.targetAmountMinor) * 100,
+                        ),
+                      )
+                    : null;
+                return (
+                  <div
+                    key={w.id}
+                    className={`rounded-2xl border p-6 flex flex-col justify-between transition-colors ${theme.surface}`}
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <span
+                          className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-white"
+                          style={{ backgroundColor: w.accentColor }}
+                        >
+                          <Wallet className="h-4 w-4" aria-hidden="true" />
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${theme.badge}`}
+                          >
+                            {w.category}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openEditWalletModal(w)}
+                            aria-label={`Edit ${w.name}`}
+                            title="Edit wallet"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-white/75 dark:bg-[#0F1A2B]/80 text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-[#192B47] hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <h3 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
+                        {w.name}
+                      </h3>
+                      <p className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+                        {formatNgnFromMinor(w.balanceMinor)}
+                      </p>
+
+                      {w.targetAmountMinor ? (
+                        <div className="mt-4">
+                          <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                            <span>Goal Progress</span>
+                            <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                              {pct ?? 0}%
+                            </span>
+                          </div>
+                          <div
+                            className={`mt-1.5 h-2.5 w-full rounded-full overflow-hidden ${theme.barTrack}`}
+                          >
+                            <div
+                              className="h-full rounded-full paysplit-striped-bar"
+                              style={{ width: `${Math.max(pct ?? 0, 4)}%` }}
+                            />
+                          </div>
+                          <p className="mt-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            Target: {formatNgnFromMinor(w.targetAmountMinor)} ·{' '}
+                            {w.linkedRulesCount} rule
+                            {w.linkedRulesCount === 1 ? '' : 's'}
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="mt-3 text-xs text-slate-600 dark:text-slate-300">
+                          No fixed target · {w.linkedRulesCount} linked rule
+                          {w.linkedRulesCount === 1 ? '' : 's'}
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void openWalletDetail(w.id)}
+                      className="mt-5 pt-3.5 border-t border-slate-900/10 dark:border-white/15 inline-flex items-center justify-between text-xs font-semibold text-slate-900 dark:text-white hover:text-[#0F84D4] dark:hover:text-[#55BCFB] cursor-pointer"
+                    >
+                      <span>View wallet</span>
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Figma P35: All Wallet Activity Table */}
+          <Surface className="overflow-hidden">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 dark:border-[#22344D] px-6 py-4">
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  All Wallet Activity
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Confirmed salary split allocations credited to your internal
+                  wallets
+                </p>
+              </div>
+              <div className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'credit', label: 'Money in' },
+                    { id: 'debit', label: 'Money out' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setWalletActivityFilter(item.id);
+                      setWalletActivityPage(1);
+                    }}
+                    className={`rounded-lg px-3 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+                      walletActivityFilter === item.id
+                        ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/70 dark:bg-[#0B1424] text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    <th className="py-3 px-6">Wallet / Reference</th>
+                    <th className="py-3 px-4">Category</th>
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-6 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A]">
+                  {loading ? (
+                    <tr>
+                      <td colSpan={5} className="p-6">
+                        <Skeleton className="h-10 w-full" />
+                      </td>
+                    </tr>
+                  ) : pagedWalletActivity.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={5}
+                        className="py-10 px-6 text-center text-xs text-slate-500 dark:text-slate-400"
+                      >
+                        No wallet activity recorded yet. Allocations appear here
+                        when confirmed salary splits run.
+                      </td>
+                    </tr>
+                  ) : (
+                    pagedWalletActivity.map((tx) => (
+                      <tr
+                        key={tx.id}
+                        onClick={() => setSelectedTx(tx)}
+                        className="hover:bg-[#EDF6FF]/50 dark:hover:bg-[#15253D] transition-colors cursor-pointer"
+                      >
+                        <td className="py-3.5 px-6">
+                          <p className="font-semibold text-slate-900 dark:text-white">
+                            {tx.destinationLabel}
+                          </p>
+                          <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            {tx.reference}
+                          </p>
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300">
+                          {tx.category}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {formatShortDate(tx.occurredAt)}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span className="inline-flex rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 text-[11px] font-semibold capitalize text-emerald-700 dark:text-emerald-300">
+                            {tx.status}
+                          </span>
+                        </td>
+                        <td
+                          className={`py-3.5 px-6 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                            tx.direction === 'credit'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-slate-900 dark:text-slate-100'
+                          }`}
+                        >
+                          {formatNgnFromMinor(tx.amountMinor, {
+                            showSign: true,
+                            direction: tx.direction,
+                          })}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <PaginationBar
+              currentPage={walletActivityPage}
+              totalPages={walletActivityTotalPages}
+              totalItems={filteredWalletActivity.length}
+              pageSize={PAGE_SIZE}
+              onPageChange={setWalletActivityPage}
+            />
+          </Surface>
+        </div>
+      ) : (
+        /* Figma P48: Beneficiary Table Tab */
+        <Surface className="overflow-hidden">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 dark:border-[#22344D] p-4 sm:px-6">
+            <div className="relative flex-1 max-w-sm">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 dark:text-slate-500"
+                aria-hidden="true"
+              />
+              <Input
+                value={benSearch}
+                onChange={(e) => {
+                  setBenSearch(e.target.value);
+                  setBenPage(1);
+                }}
+                placeholder="Search beneficiaries by name, bank, or category..."
+                className="h-9 pl-9 text-xs"
+              />
+            </div>
+
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1">
+              {(['all', 'active', 'paused'] as const).map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => {
+                    setBenStatusFilter(status);
+                    setBenPage(1);
+                  }}
+                  className={`rounded-lg px-3 py-1 text-xs font-semibold capitalize cursor-pointer transition-colors ${
+                    benStatusFilter === status
+                      ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {status}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/70 dark:bg-[#0B1424] text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  <th className="py-3 pl-5 pr-2 w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all beneficiaries on page"
+                      checked={allBensOnPageSelected}
+                      onChange={toggleAllBensOnPage}
+                      className="h-4 w-4 rounded border-slate-300 dark:border-[#37537A] dark:bg-[#0B1424] text-[#2DA9F8] focus:ring-[#2DA9F8] cursor-pointer"
+                    />
+                  </th>
+                  <th className="py-3 px-4">Recipient / Entity</th>
+                  <th className="py-3 px-4">Bank Name</th>
+                  <th className="py-3 px-4">Account Number</th>
+                  <th className="py-3 px-4">Category</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-6 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A]">
+                {loading ? (
+                  <tr>
+                    <td colSpan={7} className="p-6">
+                      <Skeleton className="h-10 w-full" />
+                    </td>
+                  </tr>
+                ) : pagedBeneficiaries.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-14 px-6 text-center">
+                      <Building
+                        className="mx-auto h-8 w-8 text-slate-300 dark:text-slate-600"
+                        aria-hidden="true"
+                      />
+                      <p className="mt-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
+                        No saved beneficiaries found
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        Add Nigerian bank recipients to route part of your
+                        salary automatically.
+                      </p>
+                    </td>
+                  </tr>
+                ) : (
+                  pagedBeneficiaries.map((b) => (
+                    <tr
+                      key={b.id}
+                      className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D] transition-colors"
+                    >
+                      <td className="py-3.5 pl-5 pr-2">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${b.accountName}`}
+                          checked={selectedBenIds.has(b.id)}
+                          onChange={() => toggleBenRow(b.id)}
+                          className="h-4 w-4 rounded border-slate-300 dark:border-[#37537A] dark:bg-[#0B1424] text-[#2DA9F8] focus:ring-[#2DA9F8] cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-3.5 px-4 font-semibold text-slate-900 dark:text-white">
+                        <button
+                          type="button"
+                          onClick={() => void openBeneficiaryDetail(b.id)}
+                          className="hover:text-[#1897EB] dark:hover:text-[#55BCFB] text-left cursor-pointer"
+                        >
+                          {b.accountName}
+                        </button>
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
+                        {b.bankName}
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                        {b.accountNumberMasked}
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300">
+                        {b.category}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <span
+                          className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold capitalize ${
+                            b.status === 'active'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {b.status}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-6 text-right">
+                        <div className="inline-flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => void openBeneficiaryDetail(b.id)}
+                            className="text-xs font-semibold text-[#1897EB] hover:text-[#0F84D4] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
+                          >
+                            View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditBeneficiaryModal(b)}
+                            className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleToggleBeneficiaryStatus(b)
+                            }
+                            className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                          >
+                            {b.status === 'active' ? 'Pause' : 'Resume'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteBeneficiary(b.id)}
+                            className="text-xs font-semibold text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300 cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <PaginationBar
+            currentPage={benPage}
+            totalPages={benTotalPages}
+            totalItems={filteredBeneficiaries.length}
+            pageSize={PAGE_SIZE}
+            onPageChange={setBenPage}
+          />
+        </Surface>
+      )}
+
+      {renderModals()}
     </div>
   );
 }

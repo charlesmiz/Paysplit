@@ -1,25 +1,38 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-brand-50: #eff6ff;
-  --color-brand-100: #dbeafe;
-  --color-brand-200: #bfdbfe;
-  --color-brand-500: #2563eb;
-  --color-brand-600: #1d4ed8;
-  --color-brand-700: #1e40af;
-  --color-surface-canvas: #f4f8fd;
-  --color-surface-muted: #eaf2fb;
+  --color-brand-50: #edf7ff;
+  --color-brand-100: #d9efff;
+  --color-brand-200: #b8e1ff;
+  --color-brand-400: #55bcfb;
+  --color-brand-500: #2da9f8;
+  --color-brand-600: #1897eb;
+  --color-brand-700: #0f84d4;
+  --color-surface-canvas: #f7f9fc;
+  --color-surface-muted: #edf5ff;
+  --color-navy-950: #030914;
+  --color-navy-900: #071626;
+  --color-navy-800: #0d2238;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
     color: #0f172a;
-    background-color: #f4f8fd;
+    background-color: #f7f9fc;
+    scroll-behavior: smooth;
+    color-scheme: light;
+  }
+
+  html.dark {
+    color: #f1f5f9;
+    background-color: #070e1a;
+    color-scheme: dark;
   }
 
   h1,
@@ -33,6 +46,76 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Figma Ice-Blue KPI & Stepper Surface */
+.paysplit-ice-card {
+  background: linear-gradient(180deg, #edf6ff 0%, #f7fbff 100%);
+  border: 1px solid #dcebff;
+}
+
+.dark .paysplit-ice-card {
+  background: linear-gradient(180deg, #102138 0%, #0d1a2d 100%);
+  border: 1px solid #1e3a5f;
+}
+
+/* Figma Dark Navy Hero Surface with Subtle Ambient Depth */
+.paysplit-navy-hero {
+  background:
+    radial-gradient(65% 85% at 88% 15%, rgba(45, 169, 248, 0.2) 0%, rgba(7, 22, 38, 0) 68%),
+    radial-gradient(50% 65% at 12% 95%, rgba(20, 184, 166, 0.12) 0%, rgba(3, 9, 20, 0) 65%),
+    linear-gradient(135deg, #030914 0%, #07182b 58%, #0a2037 100%);
+}
+
+/* Figma Soft Wave Modal Top Header */
+.paysplit-wave-header {
+  background: linear-gradient(180deg, #eef5fc 0%, #f7fafd 65%, #ffffff 100%);
+}
+
+.dark .paysplit-wave-header {
+  background: linear-gradient(180deg, #13253e 0%, #101e33 65%, #0f1a2b 100%);
+}
+
+/* Figma Striped Progress Fill (P35 / P59 Wallet Cards) */
+.paysplit-striped-bar {
+  background-color: #111827;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0.16) 4px,
+    transparent 4px,
+    transparent 9px
+  );
+}
+
+.dark .paysplit-striped-bar {
+  background-color: #38bdf8;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(15, 23, 42, 0.24),
+    rgba(15, 23, 42, 0.24) 4px,
+    transparent 4px,
+    transparent 9px
+  );
+}
+
+/* Figma Sunburst Celebration Glow (P11 / P16) */
+.paysplit-sunburst {
+  background: radial-gradient(
+    circle at 50% 48%,
+    rgba(45, 169, 248, 0.22) 0%,
+    rgba(45, 169, 248, 0.08) 38%,
+    rgba(255, 255, 255, 0) 70%
+  );
+}
+
+.dark .paysplit-sunburst {
+  background: radial-gradient(
+    circle at 50% 48%,
+    rgba(45, 169, 248, 0.3) 0%,
+    rgba(45, 169, 248, 0.1) 40%,
+    rgba(15, 26, 43, 0) 72%
+  );
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -6,6 +6,7 @@ import type {
   AdminCustomerOverviewDTO,
   AdminPayoutsOverviewDTO,
   AdminRecentInflowDTO,
+  AdminSandboxDepositResultDTO,
   AllocationExecutionResponseDTO,
   AllocationExecutionsOverviewDTO,
   AllocationMethod,
@@ -15,11 +16,13 @@ import type {
   BeneficiaryBankVerificationDTO,
   BeneficiaryDetailDTO,
   BeneficiaryDTO,
+  BytidDocumentSandboxOutcome,
   CustomerAnalyticsDTO,
   CustomerDashboardSummaryDTO,
   DestinationType,
   KycLivenessSessionDTO,
   KycLivenessSessionPollDTO,
+  KycPassportMode,
   KycStatusResponseDTO,
   LedgerTransactionDTO,
   NigerianIdentityType,
@@ -302,6 +305,19 @@ export const authApi = {
       '/api/v1/admin/salary-accounts/reconcile',
       { method: 'POST', body: input ?? {} },
     ),
+
+  createAdminSandboxDeposit: (input: {
+    profileId: string;
+    amountNgn?: number;
+    amountMinor?: number;
+    reference: string;
+    payerName?: string;
+    narration?: string;
+  }) =>
+    apiRequest<{ data: AdminSandboxDepositResultDTO }>(
+      '/api/v1/admin/salary-accounts/sandbox-deposit',
+      { method: 'POST', body: input },
+    ),
 };
 
 export const adminPayoutsApi = {
@@ -349,7 +365,10 @@ export const kycApi = {
 
   verifyIdentity: (input: {
     identityType: NigerianIdentityType;
-    identityNumber: string;
+    identityNumber?: string;
+    passportMode?: KycPassportMode;
+    documentImageBase64?: string;
+    sandboxOutcome?: BytidDocumentSandboxOutcome;
     dateOfBirth?: string;
   }) =>
     apiRequest<{ data: AuthenticatedContextDTO }>(
@@ -382,8 +401,10 @@ export const kycApi = {
     }>('/api/v1/kyc/liveness/session'),
 
   submitLiveness: (input: {
-    identityNumber: string;
+    identityNumber?: string;
     selfieImageBase64?: string;
+    documentImageBase64?: string;
+    sandboxOutcome?: BytidDocumentSandboxOutcome;
     livenessSessionId?: string;
   }) =>
     apiRequest<{ data: AuthenticatedContextDTO }>(

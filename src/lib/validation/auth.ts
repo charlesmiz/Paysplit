@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   getCountryByCode,
   normalizeAndValidatePhone,
+  normalizeCountryCode,
 } from '../../shared/constants/countries.ts';
 
 export const passwordPolicySchema = z
@@ -78,15 +79,17 @@ export const resendVerificationSchema = z.object({
   email: emailSchema,
 });
 
+const canonicalCountryCodeSchema = z
+  .string()
+  .trim()
+  .transform((val) => normalizeCountryCode(val) ?? val.toUpperCase())
+  .refine((code) => Boolean(getCountryByCode(code)), {
+    message: 'Please select a supported country.',
+  });
+
 export const profileBasicsSchema = z
   .object({
-    countryCode: z
-      .string()
-      .trim()
-      .toUpperCase()
-      .refine((code) => Boolean(getCountryByCode(code)), {
-        message: 'Please select a supported country.',
-      }),
+    countryCode: canonicalCountryCodeSchema,
     phoneNumber: z.string().trim().min(5, 'Phone number is required.').max(24),
   })
   .superRefine((data, ctx) => {
@@ -104,14 +107,7 @@ export const profileUpdateSchema = z
   .object({
     firstName: nameSchema,
     lastName: nameSchema,
-    countryCode: z
-      .string()
-      .trim()
-      .toUpperCase()
-      .refine((code) => Boolean(getCountryByCode(code)), {
-        message: 'Please select a supported country.',
-      })
-      .optional(),
+    countryCode: canonicalCountryCodeSchema.optional(),
     phoneNumber: z.string().trim().max(24).optional(),
   })
   .superRefine((data, ctx) => {

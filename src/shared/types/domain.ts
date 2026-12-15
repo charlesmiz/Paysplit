@@ -30,7 +30,16 @@ export type VerificationStatus =
   | 'REJECTED'
   | 'REVERIFICATION_REQUIRED';
 
-export type NigerianIdentityType = 'BVN' | 'NIN';
+export type NigerianIdentityType = 'BVN' | 'NIN' | 'PASSPORT';
+export type KycPassportMode = 'nigerian_registry' | 'document_inspection';
+export type BytidDocumentSandboxOutcome =
+  | 'verified'
+  | 'unreadable'
+  | 'expired'
+  | 'tampered'
+  | 'not_in_registry'
+  | 'other_person'
+  | 'face_mismatch';
 
 export type SalaryAccountStatus =
   | 'not_provisioned'
@@ -182,6 +191,8 @@ export interface KycStatusResponseDTO {
     faceMatchSupported: boolean;
     livenessMode: 'passive_image_pad' | 'active_challenge' | 'hosted_active_liveness';
     supportsSandboxSimulation?: boolean;
+    supportsPassportRegistry?: boolean;
+    supportsPassportDocumentSandbox?: boolean;
   };
   auditEvents: KycAuditEventDTO[];
 }
@@ -678,6 +689,23 @@ export interface AdminCustomerDetailDTO {
   wallets: WalletDTO[];
   beneficiaries: BeneficiaryDTO[];
   kycAuditEvents: KycAuditEventDTO[];
+  sandboxDepositEnabled?: boolean;
+}
+
+export interface AdminSandboxDepositResultDTO {
+  inflowId: string;
+  profileId: string;
+  salaryAccountId: string;
+  providerName: 'sandbox_admin_deposit';
+  providerMode: 'Test';
+  providerTransactionRef: string;
+  amountMinor: number;
+  currency: string;
+  narration: string;
+  payerName: string;
+  simulatedLabel: string;
+  confirmedAt: string;
+  splitAutoExecuted: false;
 }
 
 export type ReconciliationTriggerSource =

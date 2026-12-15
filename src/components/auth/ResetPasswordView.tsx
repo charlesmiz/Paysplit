@@ -81,22 +81,22 @@ export function ResetPasswordView({
 
   return (
     <AuthShell
-      title="Set a new password"
-      subtitle="Choose a strong password to protect your PaySplit account. All existing sessions will be signed out."
+      title="Set New Password"
+      subtitle="Choose a strong password for your PaySplit account. All existing sessions will be signed out."
       onNavigate={onNavigate}
     >
       {tokenInvalidError ? (
         <div className="space-y-5">
           <div className="flex items-start gap-3">
             <XCircle
-              className="mt-0.5 h-6 w-6 shrink-0 text-red-600"
+              className="mt-0.5 h-6 w-6 shrink-0 text-red-600 dark:text-red-400"
               aria-hidden="true"
             />
             <div>
-              <h3 className="font-display text-base font-bold text-slate-900">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
                 Reset link unavailable
               </h3>
-              <p className="mt-1 text-sm text-slate-600 leading-relaxed">
+              <p className="mt-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 {tokenInvalidError}
               </p>
             </div>
@@ -105,28 +105,28 @@ export function ResetPasswordView({
             className="w-full"
             onClick={() => onNavigate('/forgot-password')}
           >
-            Request a new reset link
+            Request a New Reset Link
           </Button>
         </div>
       ) : completed ? (
         <div className="space-y-5">
           <div className="flex items-start gap-3">
             <CheckCircle2
-              className="mt-0.5 h-6 w-6 shrink-0 text-emerald-600"
+              className="mt-0.5 h-6 w-6 shrink-0 text-emerald-600 dark:text-emerald-400"
               aria-hidden="true"
             />
             <div>
-              <h3 className="font-display text-base font-bold text-slate-900">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
                 Password updated
               </h3>
-              <p className="mt-1 text-sm text-slate-600 leading-relaxed">
+              <p className="mt-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 Your password has been reset and previous sessions have been
                 revoked. Sign in with your new password.
               </p>
             </div>
           </div>
           <Button className="w-full" onClick={() => onNavigate('/login')}>
-            Continue to sign in
+            Continue to Sign In
           </Button>
         </div>
       ) : (
@@ -134,7 +134,7 @@ export function ResetPasswordView({
           {formError && <AlertBanner tone="error">{formError}</AlertBanner>}
 
           <div>
-            <Label htmlFor="reset-new-password">New password</Label>
+            <Label htmlFor="reset-new-password">New Password</Label>
             <div className="relative mt-1.5">
               <Input
                 id="reset-new-password"
@@ -152,7 +152,7 @@ export function ResetPasswordView({
                 type="button"
                 onClick={() => setShowPassword((prev) => !prev)}
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
               >
                 {showPassword ? (
                   <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -165,7 +165,7 @@ export function ResetPasswordView({
           </div>
 
           <div>
-            <Label htmlFor="reset-confirm-password">Confirm new password</Label>
+            <Label htmlFor="reset-confirm-password">Confirm New Password</Label>
             <Input
               id="reset-confirm-password"
               name="confirmPassword"
@@ -187,7 +187,7 @@ export function ResetPasswordView({
             isLoading={submitting}
             loadingLabel="Updating password..."
           >
-            Update password
+            Confirm
           </Button>
         </form>
       )}

@@ -12,14 +12,17 @@ import { AnalyticsView } from './components/finance/AnalyticsView.tsx';
 import { DestinationsView } from './components/finance/DestinationsView.tsx';
 import { SplitRulesView } from './components/finance/SplitRulesView.tsx';
 import { TransactionsView } from './components/finance/TransactionsView.tsx';
+import { LandingPageView } from './components/landing/LandingPageView.tsx';
 import {
   AdminShell,
   CustomerShell,
   PaySplitLogo,
 } from './components/layout/PaySplitShell.tsx';
 import { OnboardingView } from './components/onboarding/OnboardingView.tsx';
+import { SetupChecklistWizard } from './components/onboarding/SetupChecklistWizard.tsx';
 import { AlertBanner, Button, Skeleton } from './components/ui/primitives.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
+import { ThemeProvider } from './context/ThemeContext.tsx';
 import {
   canAccessAdminArea,
   evaluateCustomerRouteAccess,
@@ -64,6 +67,8 @@ function useLocationRoute() {
 const CUSTOMER_PROTECTED_PATHS = new Set([
   '/dashboard',
   '/onboarding',
+  '/onboarding/kyc',
+  '/setup',
   '/settings',
   '/transactions',
   '/destinations',
@@ -78,13 +83,12 @@ function PaySplitRouter() {
     'overview' | 'payouts' | 'users' | 'settings'
   >('overview');
 
-  // Normalize root path cleanly
+  // Route authenticated users away from root '/' into their workspace;
+  // unauthenticated visitors see the Figma P03 Public Marketing Landing Page at '/'.
   React.useEffect(() => {
     if (loading) return;
-    if (pathname === '/' || pathname === '') {
-      if (!authContext) {
-        navigate('/login', true);
-      } else if (canAccessAdminArea(authContext.role)) {
+    if ((pathname === '/' || pathname === '') && authContext) {
+      if (canAccessAdminArea(authContext.role)) {
         navigate('/admin/dashboard', true);
       } else if (!authContext.onboarding.emailVerified) {
         navigate('/verify-email', true);
@@ -111,7 +115,16 @@ function PaySplitRouter() {
         requestedPath: pathname,
       });
       if (!decision.allowed) {
-        navigate(decision.redirectTo, true);
+        if (decision.redirectTo === '/login') {
+          const searchStr = searchParams.toString();
+          const fullReturn = `${pathname}${searchStr ? `?${searchStr}` : ''}`;
+          navigate(
+            `/login?redirect=${encodeURIComponent(fullReturn)}`,
+            true,
+          );
+        } else {
+          navigate(decision.redirectTo, true);
+        }
       }
     }
 
@@ -120,31 +133,40 @@ function PaySplitRouter() {
         navigate('/admin/login', true);
       }
     }
-  }, [pathname, loading, authContext, navigate]);
+  }, [pathname, searchParams, loading, authContext, navigate]);
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#F4F8FD] flex flex-col items-center justify-center p-6">
+      <div className="min-h-screen bg-[#F7F9FC] dark:bg-[#070E1A] flex flex-col items-center justify-center p-6">
         <div className="w-full max-w-sm space-y-4">
           <div className="flex justify-center">
             <PaySplitLogo />
           </div>
           <Skeleton className="h-3 w-48 mx-auto" />
-          <Skeleton className="h-32 w-full rounded-xl" />
+          <Skeleton className="h-32 w-full rounded-2xl" />
         </div>
       </div>
     );
   }
 
   // ========================================================================
-  // Public Authentication Routes
+  // Public Landing & Authentication Routes
   // ========================================================================
+  if (pathname === '/' || pathname === '') {
+    return <LandingPageView onNavigate={navigate} />;
+  }
+
   if (pathname === '/register') {
     return <RegisterView onNavigate={navigate} />;
   }
 
   if (pathname === '/login') {
-    return <LoginView onNavigate={navigate} />;
+    return (
+      <LoginView
+        redirectTo={searchParams.get('redirect')}
+        onNavigate={navigate}
+      />
+    );
   }
 
   if (pathname === '/verify-email') {
@@ -182,8 +204,8 @@ function PaySplitRouter() {
     }
     if (!canAccessAdminArea(authContext.role)) {
       return (
-        <div className="min-h-screen bg-[#F4F8FD] flex items-center justify-center p-6">
-          <div className="max-w-md w-full rounded-xl border border-slate-200 bg-white p-8 space-y-5">
+        <div className="min-h-screen bg-[#F7F9FC] dark:bg-[#070E1A] flex items-center justify-center p-6">
+          <div className="max-w-md w-full rounded-2xl border border-[#E5ECF3] dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] p-8 space-y-5 shadow-sm">
             <PaySplitLogo onClick={() => navigate('/dashboard')} />
             <AlertBanner tone="error" title="Administrator access required">
               Your account has customer permissions only and is not authorised
@@ -227,19 +249,24 @@ function PaySplitRouter() {
     return (
       <CustomerShell
         authContext={authContext}
-        currentPath={pathname}
+        currentPath={pathname === '/onboarding/kyc' ? '/onboarding' : pathname}
         onNavigate={navigate}
         onLogout={async () => {
           await logout();
-          navigate('/login', true);
+          navigate('/', true);
         }}
       >
-        {pathname === '/onboarding' ? (
-          <OnboardingView onNavigate={navigate} />
+        {pathname === '/onboarding' || pathname === '/onboarding/kyc' ? (
+          <OnboardingView
+            onNavigate={navigate}
+            isKycDirectRoute={pathname === '/onboarding/kyc'}
+          />
+        ) : pathname === '/setup' ? (
+          <SetupChecklistWizard onNavigate={navigate} />
         ) : pathname === '/settings' ? (
           <SettingsView onNavigate={navigate} />
         ) : pathname === '/transactions' ? (
-          <TransactionsView />
+          <TransactionsView onNavigate={navigate} />
         ) : pathname === '/destinations' ? (
           <DestinationsView
             initialWalletId={searchParams.get('wallet')}
@@ -253,7 +280,7 @@ function PaySplitRouter() {
         ) : pathname === '/split-rules' ? (
           <SplitRulesView onNavigate={navigate} />
         ) : pathname === '/analytics' ? (
-          <AnalyticsView />
+          <AnalyticsView onNavigate={navigate} />
         ) : (
           <CustomerDashboardView onNavigate={navigate} />
         )}
@@ -261,13 +288,15 @@ function PaySplitRouter() {
     );
   }
 
-  return <LoginView onNavigate={navigate} />;
+  return <LandingPageView onNavigate={navigate} />;
 }
 
 export default function App() {
   return (
-    <AuthProvider>
-      <PaySplitRouter />
-    </AuthProvider>
+    <ThemeProvider>
+      <AuthProvider>
+        <PaySplitRouter />
+      </AuthProvider>
+    </ThemeProvider>
   );
 }

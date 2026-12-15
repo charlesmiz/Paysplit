@@ -3,6 +3,7 @@ import {
   maskIdentityNumber,
   redactSensitiveText,
 } from '../../../lib/security/redaction.ts';
+import { stripImageDataUriPrefix } from '../../../lib/validation/kyc.ts';
 import type { VerificationStatus } from '../../../shared/types/domain.ts';
 import {
   KycProviderError,
@@ -392,6 +393,9 @@ export class BytidKycProvider implements KycVerificationProvider {
     const isProductionRuntime =
       (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
 
+    const sandboxSimulationAllowed =
+      Boolean(apiKey && isSandboxKey) && !isProductionRuntime;
+
     return {
       providerName: this.providerName,
       configured: Boolean(apiKey && keyFormatValid),
@@ -399,8 +403,9 @@ export class BytidKycProvider implements KycVerificationProvider {
       missingEnvVars,
       faceMatchSupported: true,
       livenessMode: 'hosted_active_liveness',
-      supportsSandboxSimulation:
-        Boolean(apiKey && isSandboxKey) && !isProductionRuntime,
+      supportsSandboxSimulation: sandboxSimulationAllowed,
+      supportsPassportRegistry: Boolean(apiKey && keyFormatValid),
+      supportsPassportDocumentSandbox: sandboxSimulationAllowed,
     };
   }
 
@@ -610,10 +615,91 @@ export class BytidKycProvider implements KycVerificationProvider {
     };
   }
 
+  private assertSandboxOutcomePermitted(
+    sandboxOutcome: string | undefined,
+  ): void {
+    if (!sandboxOutcome) return;
+    const creds = this.assertConfigured();
+    const isProductionRuntime =
+      (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
+    if (
+      isProductionRuntime ||
+      !creds.isSandboxKey ||
+      creds.environment !== 'sandbox'
+    ) {
+      throw new KycProviderError(
+        'Bytid sandbox_outcome simulation is strictly forbidden in production or with live API keys.',
+        'SANDBOX_SIMULATION_FORBIDDEN',
+        403,
+        false,
+      );
+    }
+  }
+
+  private mapDocumentNegativeOutcome(
+    rawStatus: string,
+    rawRejectionCode: string,
+  ): { failureCode: string; rejectionReason: string } | null {
+    const combined = `${rawStatus} ${rawRejectionCode}`.toLowerCase();
+    if (combined.includes('unreadable') || combined.includes('blur')) {
+      return {
+        failureCode: 'DOCUMENT_UNREADABLE',
+        rejectionReason:
+          'The uploaded passport biodata page could not be read clearly. Upload a bright, flat, glare-free photo and try again.',
+      };
+    }
+    if (combined.includes('expired')) {
+      return {
+        failureCode: 'DOCUMENT_EXPIRED',
+        rejectionReason:
+          'The submitted international passport appears to be expired. Use a valid, unexpired passport.',
+      };
+    }
+    if (combined.includes('tamper') || combined.includes('forged')) {
+      return {
+        failureCode: 'DOCUMENT_TAMPERED',
+        rejectionReason:
+          'Document authenticity checks detected possible alteration or tampering on the passport image.',
+      };
+    }
+    if (combined.includes('not_in_registry') || combined.includes('not_found')) {
+      return {
+        failureCode: 'DOCUMENT_NOT_IN_REGISTRY',
+        rejectionReason:
+          'The document check reported that the identifier was not found in the checked registry.',
+      };
+    }
+    if (combined.includes('other_person') || combined.includes('holder_mismatch')) {
+      return {
+        failureCode: 'DOCUMENT_HOLDER_MISMATCH',
+        rejectionReason:
+          'The passport details appear to belong to another person and do not match your PaySplit profile.',
+      };
+    }
+    if (combined.includes('face_mismatch') || combined.includes('not_matched')) {
+      return {
+        failureCode: 'FACE_MATCH_MISMATCH',
+        rejectionReason:
+          'Your live biometric session did not match the photograph on the submitted passport biodata page.',
+      };
+    }
+    if (
+      rawStatus === 'failed' ||
+      rawStatus === 'rejected' ||
+      rawStatus === 'invalid'
+    ) {
+      return {
+        failureCode: 'DOCUMENT_VERIFICATION_FAILED',
+        rejectionReason:
+          'International passport document inspection did not pass. Please upload a clear, valid passport biodata page and retry.',
+      };
+    }
+    return null;
+  }
+
   /**
-   * Verifies a Nigerian BVN or NIN against Bytid's official registry endpoint:
-   * - POST /identity/bvn
-   * - POST /identity/nin
+   * Verifies a Nigerian BVN, NIN, Nigerian International Passport (POST /identity/passport),
+   * or International Passport document inspection (POST /documents/verify).
    * Checks BOTH top-level `success` AND `data.status`, plus `data.field_matches`.
    */
   public async verifyIdentity(
@@ -621,18 +707,174 @@ export class BytidKycProvider implements KycVerificationProvider {
   ): Promise<IdentityVerificationResult> {
     this.assertConfigured();
 
+    // -----------------------------------------------------------------------
+    // Branch 1: International Passport Document Inspection (POST /documents/verify)
+    // Explicitly does NOT perform a global passport registry lookup.
+    // -----------------------------------------------------------------------
+    const isDocumentInspection =
+      input.identityType === 'PASSPORT' &&
+      (input.passportMode === 'document_inspection' ||
+        Boolean(input.documentImageBase64));
+
+    if (isDocumentInspection) {
+      this.assertSandboxOutcomePermitted(input.sandboxOutcome);
+
+      if (!input.documentImageBase64?.trim()) {
+        throw new KycProviderError(
+          'A base64-encoded photo of your passport biodata page is required for document inspection.',
+          'INVALID_IDENTITY_DETAILS',
+          400,
+          false,
+        );
+      }
+
+      const reference =
+        input.idempotencyReference?.trim() ||
+        this.generateUniqueReference('doc_passport', input.profileId);
+
+      const payload: Record<string, unknown> = {
+        document_type: 'passport',
+        front_image: stripImageDataUriPrefix(input.documentImageBase64),
+        verify_with_registry: false,
+        reference,
+      };
+      if (input.sandboxOutcome) {
+        payload['sandbox_outcome'] = input.sandboxOutcome;
+      }
+
+      const { httpStatus, body } = await this.requestBytidJson(
+        '/documents/verify',
+        {
+          method: 'POST',
+          body: payload,
+          retryUncertain: true,
+        },
+      );
+
+      const data = this.assertBytidEnvelopeSuccess(httpStatus, body);
+      const rawRef =
+        typeof data['id'] === 'string' && data['id'].trim()
+          ? data['id'].trim()
+          : typeof data['reference'] === 'string' && data['reference'].trim()
+            ? data['reference'].trim()
+            : reference;
+      // Prefix with `doc:` so downstream steps deterministically know this is
+      // document-inspection-only (never registry-verified).
+      const providerReference = rawRef.startsWith('doc:')
+        ? rawRef
+        : `doc:${rawRef}`;
+
+      const extracted =
+        data['extracted_data'] && typeof data['extracted_data'] === 'object'
+          ? (data['extracted_data'] as Record<string, unknown>)
+          : data['data'] && typeof data['data'] === 'object'
+            ? (data['data'] as Record<string, unknown>)
+            : null;
+      const extractedDocNumber =
+        typeof extracted?.['document_number'] === 'string' &&
+        extracted['document_number'].trim()
+          ? extracted['document_number'].trim()
+          : typeof extracted?.['id_number'] === 'string' &&
+              extracted['id_number'].trim()
+            ? extracted['id_number'].trim()
+            : input.identityNumber?.trim() || '';
+      const maskedIdentifier = extractedDocNumber
+        ? maskIdentityNumber(extractedDocNumber)
+        : 'DOC-PASSPORT';
+
+      const rawStatus =
+        typeof data['status'] === 'string'
+          ? data['status'].trim().toLowerCase()
+          : '';
+      const rawOutcome =
+        typeof data['outcome'] === 'string'
+          ? data['outcome'].trim().toLowerCase()
+          : typeof data['reason'] === 'string'
+            ? data['reason'].trim().toLowerCase()
+            : typeof data['failure_reason'] === 'string'
+              ? data['failure_reason'].trim().toLowerCase()
+              : '';
+
+      const negative = this.mapDocumentNegativeOutcome(rawStatus, rawOutcome);
+      if (negative) {
+        return {
+          providerName: this.providerName,
+          providerReference,
+          identityStatus: 'REJECTED',
+          maskedIdentifier,
+          challengeRequired: false,
+          failureCode: negative.failureCode,
+          rejectionReason: negative.rejectionReason,
+          registryVerified: false,
+          verificationMethod: 'document_inspection',
+          summary: `Bytid international passport document inspection (${maskedIdentifier}) rejected (${negative.failureCode}). Document inspection does not perform global registry lookup.`,
+        };
+      }
+
+      if (rawStatus === 'pending' || rawStatus === 'in_review' || rawStatus === 'manual_review') {
+        return {
+          providerName: this.providerName,
+          providerReference,
+          identityStatus: 'PENDING_REVIEW',
+          maskedIdentifier,
+          challengeRequired: false,
+          failureCode: 'DOCUMENT_INSPECTION_PENDING_REVIEW',
+          registryVerified: false,
+          verificationMethod: 'document_inspection',
+          summary: `Bytid international passport document inspection (${maskedIdentifier}) routed to manual review (not registry-verified).`,
+        };
+      }
+
+      if (rawStatus !== 'verified' && rawStatus !== 'passed') {
+        throw new KycProviderError(
+          `Bytid document verification returned an unrecognized status (${rawStatus || 'empty'}).`,
+          'INVALID_PROVIDER_RESPONSE',
+          502,
+          true,
+        );
+      }
+
+      return {
+        providerName: this.providerName,
+        providerReference,
+        identityStatus: 'APPROVED',
+        maskedIdentifier,
+        challengeRequired: false,
+        registryVerified: false,
+        verificationMethod: 'document_inspection',
+        summary: `Bytid international passport document inspection (${maskedIdentifier}) passed visual/OCR checks (document inspection only — NOT global government registry-verified).`,
+      };
+    }
+
+    // -----------------------------------------------------------------------
+    // Branch 2: Nigerian Registry Lookups (BVN, NIN, Nigerian Passport via NIS)
+    // -----------------------------------------------------------------------
+    const identityNumber = input.identityNumber?.trim() ?? '';
+    if (!identityNumber) {
+      throw new KycProviderError(
+        `A valid ${input.identityType} number is required for registry verification.`,
+        'INVALID_IDENTITY_DETAILS',
+        400,
+        false,
+      );
+    }
+
     const endpoint =
-      input.identityType === 'BVN' ? '/identity/bvn' : '/identity/nin';
+      input.identityType === 'BVN'
+        ? '/identity/bvn'
+        : input.identityType === 'NIN'
+          ? '/identity/nin'
+          : '/identity/passport';
     const reference =
       input.idempotencyReference?.trim() ||
       this.generateUniqueReference(
         input.identityType.toLowerCase(),
         input.profileId,
       );
-    const maskedIdentifier = maskIdentityNumber(input.identityNumber);
+    const maskedIdentifier = maskIdentityNumber(identityNumber);
 
     const payload: Record<string, unknown> = {
-      id_number: input.identityNumber,
+      id_number: identityNumber,
       first_name: input.expectedFirstName.trim(),
       last_name: input.expectedLastName.trim(),
       reference,
@@ -656,6 +898,10 @@ export class BytidKycProvider implements KycVerificationProvider {
           : reference;
     const rawStatus =
       typeof data['status'] === 'string' ? data['status'].trim().toLowerCase() : '';
+    const displayLabel =
+      input.identityType === 'PASSPORT'
+        ? 'Nigerian International Passport'
+        : input.identityType;
 
     if (rawStatus === 'not_found') {
       return {
@@ -665,8 +911,13 @@ export class BytidKycProvider implements KycVerificationProvider {
         maskedIdentifier,
         challengeRequired: false,
         failureCode: 'IDENTITY_NOT_FOUND',
-        rejectionReason: `We could not find a matching ${input.identityType} record (${maskedIdentifier}). Check the 11 digits and try again.`,
-        summary: `Bytid ${input.identityType} lookup (${maskedIdentifier}) returned not_found.`,
+        rejectionReason:
+          input.identityType === 'PASSPORT'
+            ? `We could not find a matching Nigerian International Passport record (${maskedIdentifier}). Note: registry lookup covers Nigerian passports only.`
+            : `We could not find a matching ${input.identityType} record (${maskedIdentifier}). Check the 11 digits and try again.`,
+        registryVerified: false,
+        verificationMethod: 'registry_lookup',
+        summary: `Bytid ${displayLabel} lookup (${maskedIdentifier}) returned not_found.`,
       };
     }
 
@@ -678,8 +929,10 @@ export class BytidKycProvider implements KycVerificationProvider {
         maskedIdentifier,
         challengeRequired: false,
         failureCode: 'IDENTITY_VERIFICATION_FAILED',
-        rejectionReason: `${input.identityType} verification could not be confirmed with the registry. Please try again or use an alternate Nigerian ID.`,
-        summary: `Bytid ${input.identityType} lookup (${maskedIdentifier}) returned failed.`,
+        rejectionReason: `${displayLabel} verification could not be confirmed with the registry. Please try again or use an alternate Nigerian ID.`,
+        registryVerified: false,
+        verificationMethod: 'registry_lookup',
+        summary: `Bytid ${displayLabel} lookup (${maskedIdentifier}) returned failed.`,
       };
     }
 
@@ -720,7 +973,9 @@ export class BytidKycProvider implements KycVerificationProvider {
         rejectionReason:
           matchEval.rejectionReason ??
           'The details on your PaySplit profile do not match the official identity record.',
-        summary: `Bytid ${input.identityType} (${maskedIdentifier}) verified by registry but rejected due to ${matchEval.failureCode ?? 'FIELD_MISMATCH'}.`,
+        registryVerified: false,
+        verificationMethod: 'registry_lookup',
+        summary: `Bytid ${displayLabel} (${maskedIdentifier}) verified by registry but rejected due to ${matchEval.failureCode ?? 'FIELD_MISMATCH'}.`,
       };
     }
 
@@ -732,7 +987,9 @@ export class BytidKycProvider implements KycVerificationProvider {
         maskedIdentifier,
         challengeRequired: false,
         failureCode: matchEval.failureCode ?? 'NAME_PARTIAL_MISMATCH',
-        summary: `Bytid ${input.identityType} (${maskedIdentifier}) verified by registry and routed to review (${matchEval.failureCode ?? 'PARTIAL_MATCH'}).`,
+        registryVerified: false,
+        verificationMethod: 'registry_lookup',
+        summary: `Bytid ${displayLabel} (${maskedIdentifier}) verified by registry and routed to review (${matchEval.failureCode ?? 'PARTIAL_MATCH'}).`,
       };
     }
 
@@ -742,7 +999,9 @@ export class BytidKycProvider implements KycVerificationProvider {
       identityStatus: 'APPROVED',
       maskedIdentifier,
       challengeRequired: false,
-      summary: `Bytid ${input.identityType} (${maskedIdentifier}) verified and matched profile details.`,
+      registryVerified: true,
+      verificationMethod: 'registry_lookup',
+      summary: `Bytid ${displayLabel} (${maskedIdentifier}) verified against Nigerian registry and matched profile details.`,
     };
   }
 
@@ -1021,9 +1280,11 @@ export class BytidKycProvider implements KycVerificationProvider {
   }
 
   /**
-   * Matches a completed Bytid active liveness session against the official NIBSS BVN or NIMC NIN photo:
+   * Matches a completed Bytid active liveness session against:
    * - POST /identity/bvn/face-match
    * - POST /identity/nin/face-match
+   * - POST /identity/passport (Nigerian International Passport with liveness_session_id)
+   * - POST /documents/verify (International Passport document inspection with liveness_session_id)
    *
    * Strictly requires `livenessSessionId` and NEVER transmits raw `selfie_image` uploads.
    */
@@ -1042,20 +1303,193 @@ export class BytidKycProvider implements KycVerificationProvider {
       );
     }
 
+    // -----------------------------------------------------------------------
+    // Branch 1: International Passport Document Inspection + Liveness Face Match
+    // POST /documents/verify (NEVER marks as registry-verified or APPROVED tier_1)
+    // -----------------------------------------------------------------------
+    const isDocumentInspection =
+      input.identityType === 'PASSPORT' &&
+      (input.passportMode === 'document_inspection' ||
+        Boolean(input.documentImageBase64) ||
+        Boolean(input.existingReference?.startsWith('doc:')));
+
+    if (isDocumentInspection) {
+      this.assertSandboxOutcomePermitted(input.sandboxOutcome);
+
+      if (!input.documentImageBase64?.trim()) {
+        throw new KycProviderError(
+          'Re-upload your passport biodata page image to compare it with your completed active liveness session.',
+          'INVALID_IDENTITY_DETAILS',
+          400,
+          false,
+        );
+      }
+
+      const reference =
+        input.idempotencyReference?.trim() ||
+        this.generateUniqueReference('fm_doc_passport', input.profileId);
+
+      const payload: Record<string, unknown> = {
+        document_type: 'passport',
+        front_image: stripImageDataUriPrefix(input.documentImageBase64),
+        liveness_session_id: livenessSessionId,
+        verify_with_registry: false,
+        reference,
+      };
+      if (input.sandboxOutcome) {
+        payload['sandbox_outcome'] = input.sandboxOutcome;
+      }
+
+      const { httpStatus, body } = await this.requestBytidJson(
+        '/documents/verify',
+        {
+          method: 'POST',
+          body: payload,
+          retryUncertain: true,
+        },
+      );
+
+      const data = this.assertBytidEnvelopeSuccess(httpStatus, body);
+      const rawRef =
+        typeof data['id'] === 'string' && data['id'].trim()
+          ? data['id'].trim()
+          : typeof data['reference'] === 'string' && data['reference'].trim()
+            ? data['reference'].trim()
+            : reference;
+      const providerReference = rawRef.startsWith('doc:')
+        ? rawRef
+        : `doc:${rawRef}`;
+      const rawStatus =
+        typeof data['status'] === 'string'
+          ? data['status'].trim().toLowerCase()
+          : '';
+      const rawOutcome =
+        typeof data['outcome'] === 'string'
+          ? data['outcome'].trim().toLowerCase()
+          : typeof data['reason'] === 'string'
+            ? data['reason'].trim().toLowerCase()
+            : '';
+
+      const negative = this.mapDocumentNegativeOutcome(rawStatus, rawOutcome);
+      if (negative) {
+        return {
+          providerName: this.providerName,
+          providerReference,
+          faceMatchStatus: 'REJECTED',
+          failureCode: negative.failureCode,
+          rejectionReason: negative.rejectionReason,
+          registryVerified: false,
+          verificationMethod: 'document_inspection',
+          summary: `Bytid international passport document face match rejected (${negative.failureCode}).`,
+        };
+      }
+
+      const faceMatchObj =
+        data['face_match'] && typeof data['face_match'] === 'object'
+          ? (data['face_match'] as Record<string, unknown>)
+          : null;
+      const faceMatchLiveness =
+        typeof faceMatchObj?.['liveness'] === 'string'
+          ? faceMatchObj['liveness'].trim().toLowerCase()
+          : '';
+      const faceMatchStatusRaw =
+        typeof faceMatchObj?.['status'] === 'string'
+          ? faceMatchObj['status'].trim().toLowerCase()
+          : '';
+      const confidenceValue =
+        typeof faceMatchObj?.['score'] === 'number' &&
+        Number.isFinite(faceMatchObj['score'])
+          ? faceMatchObj['score']
+          : null;
+
+      if (faceMatchLiveness === 'not_checked' || faceMatchLiveness === 'failed') {
+        return {
+          providerName: this.providerName,
+          providerReference,
+          faceMatchStatus: 'REJECTED',
+          confidenceValue,
+          failureCode: 'LIVENESS_NOT_VERIFIED_ON_FACE_MATCH',
+          rejectionReason:
+            'Active liveness could not be confirmed for this passport face match. Start a fresh active liveness session.',
+          registryVerified: false,
+          verificationMethod: 'document_inspection',
+          summary: `Bytid passport document face match rejected because liveness=${faceMatchLiveness}.`,
+        };
+      }
+
+      if (
+        faceMatchStatusRaw === 'not_matched' ||
+        faceMatchStatusRaw === 'face_mismatch'
+      ) {
+        return {
+          providerName: this.providerName,
+          providerReference,
+          faceMatchStatus: 'REJECTED',
+          confidenceValue,
+          failureCode: 'FACE_MATCH_MISMATCH',
+          rejectionReason:
+            'Your live biometric session did not match the photograph on your passport biodata page.',
+          registryVerified: false,
+          verificationMethod: 'document_inspection',
+          summary: `Bytid passport document face match did not match${confidenceValue !== null ? ` (score ${Math.round(confidenceValue)}%)` : ''}.`,
+        };
+      }
+
+      if (rawStatus !== 'verified' && rawStatus !== 'passed') {
+        throw new KycProviderError(
+          `Bytid document face match returned an unrecognized status (${rawStatus || 'empty'}).`,
+          'INVALID_PROVIDER_RESPONSE',
+          502,
+          true,
+        );
+      }
+
+      // CRITICAL: International passport document inspection does NOT perform a global
+      // government registry lookup. Route completed document + liveness checks to
+      // PENDING_REVIEW so PaySplit never falsely reports registry-verified APPROVED
+      // status or bypasses NGN salary-account eligibility gates.
+      return {
+        providerName: this.providerName,
+        providerReference,
+        faceMatchStatus: 'PENDING_REVIEW',
+        confidenceValue,
+        failureCode: 'DOCUMENT_INSPECTION_ONLY_NOT_REGISTRY_VERIFIED',
+        rejectionReason: null,
+        registryVerified: false,
+        verificationMethod: 'document_inspection',
+        summary: `Bytid international passport document inspection & active liveness face match completed${confidenceValue !== null ? ` (score ${Math.round(confidenceValue)}%)` : ''}. Document inspection only — NOT global government registry-verified; routed to compliance review.`,
+      };
+    }
+
+    // -----------------------------------------------------------------------
+    // Branch 2: Nigerian Registry Face Match (BVN, NIN, Nigerian Passport)
+    // -----------------------------------------------------------------------
+    const identityNumber = input.identityNumber?.trim() ?? '';
+    if (!identityNumber) {
+      throw new KycProviderError(
+        `A verified ${input.identityType} number is required for registry face matching.`,
+        'INVALID_IDENTITY_DETAILS',
+        400,
+        false,
+      );
+    }
+
     const endpoint =
       input.identityType === 'BVN'
         ? '/identity/bvn/face-match'
-        : '/identity/nin/face-match';
+        : input.identityType === 'NIN'
+          ? '/identity/nin/face-match'
+          : '/identity/passport';
     const reference =
       input.idempotencyReference?.trim() ||
       this.generateUniqueReference(
         `fm_${input.identityType.toLowerCase()}`,
         input.profileId,
       );
-    const maskedIdentifier = maskIdentityNumber(input.identityNumber);
+    const maskedIdentifier = maskIdentityNumber(identityNumber);
 
     const payload: Record<string, unknown> = {
-      id_number: input.identityNumber,
+      id_number: identityNumber,
       liveness_session_id: livenessSessionId,
       first_name: input.expectedFirstName.trim(),
       last_name: input.expectedLastName.trim(),
@@ -1088,6 +1522,8 @@ export class BytidKycProvider implements KycVerificationProvider {
         faceMatchStatus: 'REJECTED',
         failureCode: 'IDENTITY_NOT_FOUND',
         rejectionReason: `We could not locate your ${input.identityType} record (${maskedIdentifier}) for face matching.`,
+        registryVerified: false,
+        verificationMethod: 'registry_lookup',
         summary: `Bytid ${input.identityType} face match (${maskedIdentifier}) returned not_found.`,
       };
     }
@@ -1099,6 +1535,8 @@ export class BytidKycProvider implements KycVerificationProvider {
         faceMatchStatus: 'REJECTED',
         failureCode: 'IDENTITY_VERIFICATION_FAILED',
         rejectionReason: `${input.identityType} biometric face match failed at the identity registry. Please try again.`,
+        registryVerified: false,
+        verificationMethod: 'registry_lookup',
         summary: `Bytid ${input.identityType} face match (${maskedIdentifier}) returned failed.`,
       };
     }
@@ -1137,6 +1575,8 @@ export class BytidKycProvider implements KycVerificationProvider {
         rejectionReason:
           fieldEval.rejectionReason ??
           'Profile identity fields did not match the government registry during face matching.',
+        registryVerified: false,
+        verificationMethod: 'registry_lookup',
         summary: `Bytid ${input.identityType} face match (${maskedIdentifier}) rejected due to ${fieldEval.failureCode ?? 'FIELD_MISMATCH'}.`,
       };
     }
@@ -1146,6 +1586,17 @@ export class BytidKycProvider implements KycVerificationProvider {
         ? (data['face_match'] as Record<string, unknown>)
         : null;
     if (!faceMatchObj) {
+      if (input.identityType === 'PASSPORT') {
+        return {
+          providerName: this.providerName,
+          providerReference,
+          faceMatchStatus: 'PENDING_REVIEW',
+          failureCode: 'FACE_MATCH_UNAVAILABLE',
+          registryVerified: true,
+          verificationMethod: 'registry_lookup',
+          summary: `Bytid Nigerian Passport (${maskedIdentifier}) registry record verified, but biometric photo match was unavailable; routed to compliance review.`,
+        };
+      }
       throw new KycProviderError(
         'Bytid face-match response omitted the face_match result object.',
         'INVALID_PROVIDER_RESPONSE',

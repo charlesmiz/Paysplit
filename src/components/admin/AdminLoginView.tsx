@@ -17,6 +17,10 @@ import {
   Skeleton,
 } from '../ui/primitives.tsx';
 
+/**
+ * Figma P55: Minimal crisp white Admin Login view
+ * Preserves 100% of hardened first-admin bootstrap & Google admin authentication.
+ */
 export function AdminLoginView({
   onNavigate,
 }: {
@@ -110,7 +114,9 @@ export function AdminLoginView({
     try {
       const response = await authApi.bootstrapAdmin({
         ...parsed.data,
-        ...(bootstrapSecret.trim() ? { bootstrapSecret: bootstrapSecret.trim() } : {}),
+        ...(bootstrapSecret.trim()
+          ? { bootstrapSecret: bootstrapSecret.trim() }
+          : {}),
       });
       setAuthContext(response.data);
       onNavigate('/admin/dashboard');
@@ -146,15 +152,11 @@ export function AdminLoginView({
   return (
     <AuthShell
       portalMode="admin"
-      title={
-        needsBootstrap
-          ? 'Initialize PaySplit Administrator'
-          : 'Administrator Sign In'
-      }
+      title={needsBootstrap ? 'Initialize Administrator' : 'Welcome back!'}
       subtitle={
         needsBootstrap
           ? 'No administrator account exists yet. Complete this one-time setup to claim the Super Administrator role. This form locks permanently after creation.'
-          : 'Sign in with an explicitly authorised administrator account. Ordinary customer accounts cannot access this console.'
+          : 'Sign in with an authorised PaySplit administrator account to access operations and payouts.'
       }
       onNavigate={onNavigate}
     >
@@ -281,11 +283,12 @@ export function AdminLoginView({
           )}
 
           <div>
-            <Label htmlFor="admin-login-email">Administrator email</Label>
+            <Label htmlFor="admin-login-email">Email Address</Label>
             <Input
               id="admin-login-email"
               type="email"
               autoComplete="email"
+              placeholder="admin@paysplit.ng"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               hasError={Boolean(fieldErrors['email'])}
@@ -301,6 +304,7 @@ export function AdminLoginView({
               id="admin-login-password"
               type="password"
               autoComplete="current-password"
+              placeholder="Enter administrator password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               hasError={Boolean(fieldErrors['password'])}
@@ -316,15 +320,17 @@ export function AdminLoginView({
             isLoading={submitting}
             loadingLabel="Verifying credentials..."
           >
-            Sign in to Admin Console
+            Confirm &amp; Sign In
           </Button>
 
           <div className="relative py-1">
             <div className="absolute inset-0 flex items-center">
-              <span className="w-full border-t border-slate-200" />
+              <span className="w-full border-t border-slate-200 dark:border-[#22344D]" />
             </div>
             <div className="relative flex justify-center text-xs">
-              <span className="bg-white px-3 text-slate-400">or</span>
+              <span className="bg-white dark:bg-[#0F1A2B] px-3 text-slate-500 dark:text-slate-400">
+                or
+              </span>
             </div>
           </div>
 

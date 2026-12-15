@@ -1,20 +1,30 @@
 import * as React from 'react';
-import { Download } from 'lucide-react';
+import { ChevronRight, Download } from 'lucide-react';
 import { ApiRequestError, financeApi } from '../../lib/api-client.ts';
 import type { CustomerAnalyticsDTO } from '../../shared/types/domain.ts';
 import { formatNgnFromMinor } from '../../shared/utilities/format.ts';
 import {
   AlertBanner,
   Button,
+  IceCard,
   Skeleton,
   Surface,
 } from '../ui/primitives.tsx';
+import {
+  CashFlowBarChart,
+  SalaryPartitionDonut,
+} from '../ui/walletTheme.tsx';
 
 /**
- * Figma p43: Customer Analytics Page
- * Uses NGN (₦) formatting and strictly real database metrics (resolving Figma p43 `$` placeholder conflict).
+ * Figma P43: Customer Analytics Page
+ * Uses NGN (₦) formatting, 4 IceCard KPIs, interactive Cash Flow chart,
+ * and circular SVG Estimated Salary Partition donut.
  */
-export function AnalyticsView() {
+export function AnalyticsView({
+  onNavigate,
+}: {
+  onNavigate?: (path: string) => void;
+}) {
   const [data, setData] = React.useState<CustomerAnalyticsDTO | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -60,25 +70,37 @@ export function AnalyticsView() {
     }
   };
 
-  const maxMinor = Math.max(
-    1,
-    ...(data?.cashFlowSeries ?? []).map((p) =>
-      Math.max(p.confirmedInflowMinor, p.allocatedOutflowMinor),
-    ),
-  );
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+          {onNavigate && (
+            <nav
+              aria-label="Breadcrumb"
+              className="mb-1.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+            >
+              <button
+                type="button"
+                onClick={() => onNavigate('/dashboard')}
+                className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Dashboard
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                Analytics
+              </span>
+            </nav>
+          )}
+          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
             Analytics
           </h1>
-          <p className="mt-1 text-sm text-slate-600">
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
             Real-time view of confirmed salary inflows, distribution volume, and
             savings target attainment.
           </p>
         </div>
+
         <Button
           variant="outline"
           size="sm"
@@ -93,168 +115,103 @@ export function AnalyticsView() {
 
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
+      {/* 4 Figma IceCard KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Surface className="p-5">
-          <p className="text-xs font-medium text-slate-500">
+        <IceCard>
+          <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             Total Confirmed Inflow
           </p>
           {loading ? (
             <Skeleton className="mt-2 h-7 w-28" />
           ) : (
-            <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
               {formatNgnFromMinor(data?.totalConfirmedInflowMinor ?? 0)}
             </p>
           )}
-        </Surface>
-        <Surface className="p-5">
-          <p className="text-xs font-medium text-slate-500">
+        </IceCard>
+
+        <IceCard>
+          <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             Total Funds Distributed
           </p>
           {loading ? (
             <Skeleton className="mt-2 h-7 w-28" />
           ) : (
-            <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
               {formatNgnFromMinor(data?.totalFundsDistributedMinor ?? 0)}
             </p>
           )}
-        </Surface>
-        <Surface className="p-5">
-          <p className="text-xs font-medium text-slate-500">
+        </IceCard>
+
+        <IceCard>
+          <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             Rule Execution Success
           </p>
           {loading ? (
             <Skeleton className="mt-2 h-7 w-20" />
           ) : (
-            <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
               {data?.ruleExecutionSuccessRate != null
                 ? `${data.ruleExecutionSuccessRate}%`
                 : '—'}
             </p>
           )}
-        </Surface>
-        <Surface className="p-5">
-          <p className="text-xs font-medium text-slate-500">
+        </IceCard>
+
+        <IceCard>
+          <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             Wallet Target Attainment
           </p>
           {loading ? (
             <Skeleton className="mt-2 h-7 w-20" />
           ) : (
-            <p className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            <p className="mt-2 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
               {data?.monthlyTargetAttainmentRate != null
                 ? `${data.monthlyTargetAttainmentRate}%`
                 : '—'}
             </p>
           )}
-        </Surface>
+        </IceCard>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Surface className="lg:col-span-2 p-6">
-          <h2 className="font-display text-base font-bold text-slate-900">
-            Salary Allocation & Split Cash Flow (NGN)
+          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+            Salary Allocation &amp; Split Cash Flow (NGN)
           </h2>
+          <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+            Hover or focus any month to inspect exact confirmed inflow and
+            distributed amounts.
+          </p>
           {loading ? (
             <Skeleton className="mt-6 h-56 w-full rounded-xl" />
-          ) : (data?.totalConfirmedInflowMinor ?? 0) === 0 ? (
-            <div className="mt-6 flex h-56 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
-              No confirmed inflows yet. Cash flow history populates
-              automatically as HePaid confirms incoming salary transfers.
-            </div>
           ) : (
-            <div className="mt-6 grid grid-cols-6 gap-4 items-end h-56 pt-4">
-              {(data?.cashFlowSeries ?? []).map((pt) => {
-                const inPct = Math.max(
-                  4,
-                  Math.round((pt.confirmedInflowMinor / maxMinor) * 100),
-                );
-                const outPct =
-                  pt.allocatedOutflowMinor > 0
-                    ? Math.max(
-                        4,
-                        Math.round((pt.allocatedOutflowMinor / maxMinor) * 100),
-                      )
-                    : 0;
-                return (
-                  <div
-                    key={pt.monthKey}
-                    className="flex flex-col items-center h-full justify-end gap-2"
-                  >
-                    <div className="flex items-end gap-1.5 h-44 w-full justify-center">
-                      <div
-                        className="w-6 rounded-t-md bg-blue-600"
-                        style={{
-                          height:
-                            pt.confirmedInflowMinor > 0 ? `${inPct}%` : '4px',
-                        }}
-                        title={`Inflow: ${formatNgnFromMinor(pt.confirmedInflowMinor)}`}
-                      />
-                      <div
-                        className="w-6 rounded-t-md bg-teal-500"
-                        style={{
-                          height: outPct > 0 ? `${outPct}%` : '4px',
-                        }}
-                        title={`Distributed: ${formatNgnFromMinor(pt.allocatedOutflowMinor)}`}
-                      />
-                    </div>
-                    <span className="text-xs font-medium text-slate-500">
-                      {pt.monthLabel}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
+            <CashFlowBarChart
+              series={data?.cashFlowSeries ?? []}
+              totalConfirmedInflowMinor={data?.totalConfirmedInflowMinor ?? 0}
+              heightClass="h-56"
+            />
           )}
         </Surface>
 
         <Surface className="p-6">
-          <h2 className="font-display text-base font-bold text-slate-900">
+          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
             Estimated Salary Partition
           </h2>
-          <p className="mt-0.5 text-xs text-slate-500">
+          <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
             Preview estimate from expected monthly salary — not transferred or
             executed
           </p>
           {loading ? (
-            <Skeleton className="mt-6 h-40 w-full rounded-xl" />
-          ) : !data?.plannedAllocationIsEstimate ||
-            (data?.partitionSlices.length ?? 0) === 0 ? (
-            <div className="mt-6 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
-              Add split rules and an expected monthly salary baseline to preview
-              your estimated salary partition.
-            </div>
+            <Skeleton className="mt-6 h-48 w-full rounded-xl" />
           ) : (
-            <div className="mt-6 space-y-4">
-              <div className="flex h-4 w-full overflow-hidden rounded-full bg-slate-100">
-                {data?.partitionSlices.map((s) => (
-                  <div
-                    key={s.category}
-                    style={{
-                      width: `${s.percentage}%`,
-                      backgroundColor: s.color,
-                    }}
-                  />
-                ))}
-              </div>
-              <div className="space-y-3">
-                {data?.partitionSlices.map((s) => (
-                  <div
-                    key={s.category}
-                    className="flex items-center justify-between text-xs"
-                  >
-                    <span className="flex items-center gap-2 font-medium text-slate-700">
-                      <span
-                        className="h-2.5 w-2.5 rounded-full"
-                        style={{ backgroundColor: s.color }}
-                      />
-                      {s.label}
-                    </span>
-                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                      {formatNgnFromMinor(s.amountMinor)} ({s.percentage}%)
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <SalaryPartitionDonut
+              slices={data?.partitionSlices ?? []}
+              isEstimate={Boolean(data?.plannedAllocationIsEstimate)}
+              onEditRules={
+                onNavigate ? () => onNavigate('/split-rules') : undefined
+              }
+            />
           )}
         </Surface>
       </div>

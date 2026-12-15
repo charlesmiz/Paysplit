@@ -202,13 +202,13 @@ export function ExecuteSplitModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/70 p-4 backdrop-blur-[2px]"
       onClick={() => {
         if (!executing) onClose();
       }}
     >
       <div
-        className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+        className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] p-6 shadow-xl"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -218,14 +218,14 @@ export function ExecuteSplitModal({
             : 'Confirm Salary Split Execution'
         }
       >
-        <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
+        <div className="flex items-start justify-between gap-4 border-b border-slate-100 dark:border-[#1E304A] pb-4">
           <div>
-            <h2 className="font-display text-lg font-bold text-slate-900">
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
               {committedResult
                 ? 'Committed Allocation Execution'
                 : 'Confirm Internal Split Allocation'}
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
               {committedResult
                 ? `Execution snapshot persisted in PostgreSQL (${committedResult.idempotencyStatus === 'already_executed' ? 'Idempotent Replay' : 'Newly Committed'}).`
                 : 'Review exact internal wallet credits and beneficiary reservations before committing to the double-entry ledger.'}
@@ -235,7 +235,7 @@ export function ExecuteSplitModal({
             type="button"
             disabled={executing}
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer disabled:opacity-40"
+            className="rounded-lg p-1.5 text-slate-400 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#192B47] hover:text-slate-600 dark:hover:text-white cursor-pointer disabled:opacity-40"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -259,17 +259,17 @@ export function ExecuteSplitModal({
         {/* COMMITTED RESULT VIEW (only shown after backend confirms commit) */}
         {!inspectLoading && committedResult && (
           <div className="mt-5 space-y-5">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/50 p-4">
               <div className="flex items-start gap-3">
                 <CheckCircle2
-                  className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700"
+                  className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400"
                   aria-hidden="true"
                 />
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-bold text-emerald-950">
+                  <p className="text-sm font-bold text-emerald-950 dark:text-emerald-200">
                     Internal Allocation Committed to Double-Entry Ledger
                   </p>
-                  <p className="mt-1 text-xs text-emerald-900">
+                  <p className="mt-1 text-xs text-emerald-900 dark:text-emerald-300">
                     Confirmed inflow{' '}
                     <span className="font-mono font-semibold">
                       {committedResult.salaryInflowRef}
@@ -286,9 +286,9 @@ export function ExecuteSplitModal({
             </div>
 
             {committedResult.summary.totalReservedForBeneficiariesMinor > 0 && (
-              <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
+              <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/45 px-4 py-3 text-xs text-amber-950 dark:text-amber-200">
                 <Clock
-                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300"
                   aria-hidden="true"
                 />
                 <div>
@@ -296,7 +296,7 @@ export function ExecuteSplitModal({
                     Beneficiary Commitments Reserved · External Bank Payouts Not
                     Initiated
                   </p>
-                  <p className="mt-0.5 text-amber-900">
+                  <p className="mt-0.5 text-amber-900 dark:text-amber-200/90">
                     <span className="font-mono font-semibold">
                       {formatNgnFromMinor(
                         committedResult.summary
@@ -314,39 +314,39 @@ export function ExecuteSplitModal({
 
             {/* Breakdown Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
-                <p className="text-[11px] font-semibold text-slate-500">
+              <div className="rounded-xl border border-slate-200 dark:border-[#22344D] bg-slate-50/70 dark:bg-[#0B1424] p-3.5">
+                <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                   Confirmed Inflow
                 </p>
-                <p className="mt-1 font-mono text-base font-bold text-slate-900 tabular-nums">
+                <p className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
                   {formatNgnFromMinor(committedResult.inflowNetAmountMinor)}
                 </p>
               </div>
-              <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3.5">
-                <p className="text-[11px] font-semibold text-blue-700">
+              <div className="rounded-xl border border-blue-200 dark:border-[#1E446E] bg-blue-50/50 dark:bg-[#10243C] p-3.5">
+                <p className="text-[11px] font-semibold text-blue-700 dark:text-sky-300">
                   Wallets Credited
                 </p>
-                <p className="mt-1 font-mono text-base font-bold text-blue-900 tabular-nums">
+                <p className="mt-1 font-mono text-base font-bold text-blue-900 dark:text-sky-100 tabular-nums">
                   {formatNgnFromMinor(
                     committedResult.summary.totalAllocatedToWalletsMinor,
                   )}
                 </p>
               </div>
-              <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5">
-                <p className="text-[11px] font-semibold text-amber-800">
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/40 p-3.5">
+                <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
                   Reserved · Pending Payout
                 </p>
-                <p className="mt-1 font-mono text-base font-bold text-amber-950 tabular-nums">
+                <p className="mt-1 font-mono text-base font-bold text-amber-950 dark:text-amber-100 tabular-nums">
                   {formatNgnFromMinor(
                     committedResult.summary.totalReservedForBeneficiariesMinor,
                   )}
                 </p>
               </div>
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5">
-                <p className="text-[11px] font-semibold text-emerald-700">
+              <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/50 dark:bg-emerald-950/40 p-3.5">
+                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                   Spendable Remainder
                 </p>
-                <p className="mt-1 font-mono text-base font-bold text-emerald-900 tabular-nums">
+                <p className="mt-1 font-mono text-base font-bold text-emerald-900 dark:text-emerald-200 tabular-nums">
                   {formatNgnFromMinor(committedResult.spendableRemainderMinor)}
                 </p>
               </div>
@@ -355,21 +355,21 @@ export function ExecuteSplitModal({
             {/* Completed Wallet Allocations */}
             {committedResult.walletAllocationsCompleted.length > 0 && (
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
                   Internal Wallet Allocations Posted (
                   {committedResult.walletAllocationsCompleted.length})
                 </h3>
-                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                <div className="divide-y divide-slate-100 dark:divide-[#1E304A] rounded-xl border border-slate-200 dark:border-[#22344D]">
                   {committedResult.walletAllocationsCompleted.map((w) => (
                     <div
                       key={w.ruleId}
                       className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="font-semibold text-slate-900 truncate">
+                        <p className="font-semibold text-slate-900 dark:text-white truncate">
                           #{w.priority} · {w.walletName}
                         </p>
-                        <p className="text-[11px] text-slate-500 truncate">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           Rule: {w.ruleName} · Ref:{' '}
                           <span className="font-mono">
                             {w.ledgerCreditReference}
@@ -377,10 +377,10 @@ export function ExecuteSplitModal({
                         </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <p className="font-mono font-bold text-emerald-700 tabular-nums">
+                        <p className="font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
                           +{formatNgnFromMinor(w.amountMinor)}
                         </p>
-                        <span className="inline-flex rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                        <span className="inline-flex rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
                           Posted to Wallet
                         </span>
                       </div>
@@ -393,29 +393,29 @@ export function ExecuteSplitModal({
             {/* Pending Beneficiary Reservations */}
             {committedResult.beneficiaryReservations.length > 0 && (
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
                   Beneficiary Commitments Reserved — Pending External Payout (
                   {committedResult.beneficiaryReservations.length})
                 </h3>
-                <div className="divide-y divide-slate-100 rounded-xl border border-amber-200 bg-amber-50/20">
+                <div className="divide-y divide-slate-100 dark:divide-amber-900/50 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/20 dark:bg-amber-950/25">
                   {committedResult.beneficiaryReservations.map((b) => (
                     <div
                       key={b.reservationId}
                       className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="font-semibold text-slate-900 truncate">
+                        <p className="font-semibold text-slate-900 dark:text-white truncate">
                           #{b.priority} · {b.beneficiaryName} ({b.bankName})
                         </p>
-                        <p className="text-[11px] text-slate-500 truncate">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           Acct {b.accountNumberMasked} · Rule: {b.ruleName}
                         </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <p className="font-mono font-bold text-amber-900 tabular-nums">
+                        <p className="font-mono font-bold text-amber-900 dark:text-amber-300 tabular-nums">
                           {formatNgnFromMinor(b.amountMinor)}
                         </p>
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-900 dark:text-amber-200">
                           <Lock className="h-2.5 w-2.5" aria-hidden="true" />
                           Reserved · Not Transferred
                         </span>
@@ -429,24 +429,24 @@ export function ExecuteSplitModal({
             {/* Skipped rules */}
             {committedResult.skippedRules.length > 0 && (
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
                   Skipped Rules ({committedResult.skippedRules.length})
                 </h3>
-                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                <div className="divide-y divide-slate-100 dark:divide-[#1E304A] rounded-xl border border-slate-200 dark:border-[#22344D]">
                   {committedResult.skippedRules.map((s) => (
                     <div
                       key={s.ruleId}
                       className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="font-medium text-slate-800 truncate">
+                        <p className="font-medium text-slate-800 dark:text-slate-200 truncate">
                           #{s.priority} · {s.ruleName} ({s.destinationName})
                         </p>
-                        <p className="text-[11px] text-slate-500">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
                           {formatSkipReason(s.skipReason)}
                         </p>
                       </div>
-                      <span className="font-mono text-slate-500 shrink-0 tabular-nums">
+                      <span className="font-mono text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
                         Requested {formatNgnFromMinor(s.requestedAmountMinor)}
                       </span>
                     </div>
@@ -456,34 +456,34 @@ export function ExecuteSplitModal({
             )}
 
             {/* Updated Account Accounting Summary */}
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs space-y-2">
-              <p className="font-semibold text-slate-800">
+            <div className="rounded-xl border border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] p-4 text-xs space-y-2">
+              <p className="font-semibold text-slate-800 dark:text-slate-200">
                 Updated Account Balance Reconciliation
               </p>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
                 <div>
-                  <span className="text-slate-500 block">
+                  <span className="text-slate-500 dark:text-slate-400 block">
                     Total Confirmed Funds
                   </span>
-                  <span className="font-mono font-bold text-slate-900">
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">
                     {formatNgnFromMinor(
                       committedResult.accountingSummary.totalConfirmedFundsMinor,
                     )}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">
+                  <span className="text-slate-500 dark:text-slate-400 block">
                     Spendable Balance
                   </span>
-                  <span className="font-mono font-bold text-emerald-700">
+                  <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
                     {formatNgnFromMinor(
                       committedResult.accountingSummary.spendableBalanceMinor,
                     )}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Wallet Savings</span>
-                  <span className="font-mono font-bold text-blue-700">
+                  <span className="text-slate-500 dark:text-slate-400 block">Wallet Savings</span>
+                  <span className="font-mono font-bold text-blue-700 dark:text-sky-300">
                     {formatNgnFromMinor(
                       committedResult.accountingSummary
                         .internalWalletSavingsMinor,
@@ -491,10 +491,10 @@ export function ExecuteSplitModal({
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">
+                  <span className="text-slate-500 dark:text-slate-400 block">
                     Reserved Beneficiaries
                   </span>
-                  <span className="font-mono font-bold text-amber-800">
+                  <span className="font-mono font-bold text-amber-800 dark:text-amber-300">
                     {formatNgnFromMinor(
                       committedResult.accountingSummary
                         .reservedBeneficiaryCommitmentsMinor,
@@ -516,15 +516,15 @@ export function ExecuteSplitModal({
         {!inspectLoading && !committedResult && inflow && (
           <div className="mt-5 space-y-5">
             {/* Confirmed Inflow Metadata */}
-            <div className="rounded-xl border border-slate-200 bg-[#F4F7FB] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="rounded-xl border border-slate-200 dark:border-[#22344D] bg-[#F4F7FB] dark:bg-[#0B1424] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   Confirmed Salary Inflow
                 </p>
-                <p className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
+                <p className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
                   {formatNgnFromMinor(inflow.netAmountMinor)}
                 </p>
-                <p className="mt-1 text-xs text-slate-600">
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
                   {inflow.payerName ? `From ${inflow.payerName} · ` : ''}
                   Ref:{' '}
                   <span className="font-mono">
@@ -532,8 +532,8 @@ export function ExecuteSplitModal({
                   </span>
                 </p>
               </div>
-              <div className="text-left sm:text-right text-xs text-slate-500">
-                <span className="inline-flex rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+              <div className="text-left sm:text-right text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex rounded-full bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/70 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                   Confirmed Deposit
                 </span>
                 <p className="mt-1.5">
@@ -544,9 +544,9 @@ export function ExecuteSplitModal({
             </div>
 
             {!canExecuteSplits && (
-              <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+              <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/45 px-4 py-3 text-xs text-amber-950 dark:text-amber-200">
                 <ShieldAlert
-                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300"
                   aria-hidden="true"
                 />
                 <div>
@@ -584,9 +584,9 @@ export function ExecuteSplitModal({
             {!previewLoading && preview && (
               <>
                 {preview.summary.shortfallTriggered && (
-                  <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
+                  <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/45 px-4 py-3 text-xs text-rose-900 dark:text-rose-200">
                     <AlertTriangle
-                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-700 dark:text-rose-400"
                       aria-hidden="true"
                     />
                     <div>
@@ -608,86 +608,86 @@ export function ExecuteSplitModal({
                 )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-3.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-blue-700">
+                  <div className="rounded-xl border border-blue-200 dark:border-[#1E446E] bg-blue-50/40 dark:bg-[#10243C] p-3.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-blue-700 dark:text-sky-300">
                       <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Internal Wallets</span>
                     </div>
-                    <p className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+                    <p className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white tabular-nums">
                       {formatNgnFromMinor(
                         preview.summary.totalAllocatedToWalletsMinor,
                       )}
                     </p>
-                    <p className="text-[11px] text-slate-500">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Credited immediately to wallets
                     </p>
                   </div>
-                  <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-3.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800">
+                  <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/35 p-3.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
                       <Lock className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Beneficiary Reserves</span>
                     </div>
-                    <p className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+                    <p className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white tabular-nums">
                       {formatNgnFromMinor(
                         preview.summary.totalPlannedForBeneficiariesMinor,
                       )}
                     </p>
-                    <p className="text-[11px] text-slate-500">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Reserved · Not sent externally yet
                     </p>
                   </div>
-                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5">
-                    <p className="text-[11px] font-semibold text-emerald-700">
+                  <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/40 dark:bg-emerald-950/35 p-3.5">
+                    <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                       Spendable Remainder
                     </p>
-                    <p className="mt-1 font-mono text-lg font-bold text-emerald-900 tabular-nums">
+                    <p className="mt-1 font-mono text-lg font-bold text-emerald-900 dark:text-emerald-200 tabular-nums">
                       {formatNgnFromMinor(
                         preview.summary.unallocatedRemainderMinor,
                       )}
                     </p>
-                    <p className="text-[11px] text-slate-500">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Remains available in salary account
                     </p>
                   </div>
                 </div>
 
                 {preview.evaluations.length > 0 ? (
-                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-[#22344D]">
                     <table className="w-full text-left border-collapse text-xs">
                       <thead>
-                        <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                        <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] text-slate-500 dark:text-slate-400">
                           <th className="py-2.5 px-3">Priority & Rule</th>
                           <th className="py-2.5 px-3">Destination</th>
                           <th className="py-2.5 px-3 text-right">Amount</th>
                           <th className="py-2.5 px-3">Action</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
+                      <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A]">
                         {preview.evaluations.map((ev) => (
                           <tr key={ev.ruleId}>
-                            <td className="py-2.5 px-3 font-medium text-slate-900">
+                            <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-white">
                               #{ev.priority} · {ev.ruleName}
                             </td>
-                            <td className="py-2.5 px-3 text-slate-600">
+                            <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
                               {ev.destinationName}
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-900">
+                            <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                               {formatNgnFromMinor(ev.allocatedAmountMinor)}
                             </td>
                             <td className="py-2.5 px-3">
                               {ev.outcome === 'allocated' ? (
                                 ev.executionKind ===
                                 'internal_wallet_allocation' ? (
-                                  <span className="inline-flex rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
+                                  <span className="inline-flex rounded-full bg-blue-50 dark:bg-[#132944] px-2 py-0.5 text-[10px] font-semibold text-blue-700 dark:text-sky-300">
                                     Credit Wallet
                                   </span>
                                 ) : (
-                                  <span className="inline-flex rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                                  <span className="inline-flex rounded-full bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
                                     Reserve Pending Payout
                                   </span>
                                 )
                               ) : (
-                                <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                                <span className="inline-flex rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
                                   Skip · {formatSkipReason(ev.skipReason)}
                                 </span>
                               )}
@@ -698,7 +698,7 @@ export function ExecuteSplitModal({
                     </table>
                   </div>
                 ) : (
-                  <p className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+                  <p className="rounded-xl border border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
                     You have no active split rules. Confirming will record an
                     immutable execution leaving the full{' '}
                     <span className="font-mono font-semibold">
@@ -708,7 +708,7 @@ export function ExecuteSplitModal({
                   </p>
                 )}
 
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Note: This action commits balanced internal double-entry
                   ledger journals for this confirmed salary inflow. Beneficiary
                   allocations are safely reserved as pending commitments and
@@ -717,7 +717,7 @@ export function ExecuteSplitModal({
               </>
             )}
 
-            <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-4">
+            <div className="flex items-center justify-end gap-2 border-t border-slate-100 dark:border-[#1E304A] pt-4">
               <Button
                 type="button"
                 variant="outline"

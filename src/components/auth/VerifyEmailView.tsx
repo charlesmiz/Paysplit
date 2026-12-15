@@ -1,8 +1,9 @@
 import * as React from 'react';
-import { ArrowRight, CheckCircle2, Mail, RefreshCw, XCircle } from 'lucide-react';
+import { Mail, RefreshCw, XCircle } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { ApiRequestError, authApi } from '../../lib/api-client.ts';
 import { AuthShell } from '../layout/PaySplitShell.tsx';
+import { WelcomeModal } from '../onboarding/WelcomeModal.tsx';
 import { AlertBanner, Button, Input, Label } from '../ui/primitives.tsx';
 
 export function VerifyEmailView({
@@ -26,6 +27,9 @@ export function VerifyEmailView({
   const [callbackMessage, setCallbackMessage] = React.useState<string | null>(
     null,
   );
+  const [verifiedFirstName, setVerifiedFirstName] = React.useState<string>(
+    authContext?.profile.firstName ?? '',
+  );
 
   const [resendEmail, setResendEmail] = React.useState(
     authContext?.profile.email ?? '',
@@ -40,7 +44,10 @@ export function VerifyEmailView({
     if (authContext?.profile.email && !resendEmail) {
       setResendEmail(authContext.profile.email);
     }
-  }, [authContext?.profile.email, resendEmail]);
+    if (authContext?.profile.firstName && !verifiedFirstName) {
+      setVerifiedFirstName(authContext.profile.firstName);
+    }
+  }, [authContext?.profile.email, authContext?.profile.firstName, resendEmail, verifiedFirstName]);
 
   React.useEffect(() => {
     if (!token) {
@@ -57,12 +64,13 @@ export function VerifyEmailView({
       .then((res) => {
         if (cancelled) return;
         setAuthContext(res.data);
+        setVerifiedFirstName(res.data.profile.firstName ?? '');
         setPreviewVerificationPath(null);
         setCallbackState('verified');
         setCallbackMessage(
           res.status === 'already_verified'
-            ? 'Your email address is already verified. You can proceed with profile setup.'
-            : 'Your email address has been verified. Redirecting to Profile Basics...',
+            ? 'Your email address is already verified.'
+            : 'Your email address has been verified.',
         );
       })
       .catch((err) => {
@@ -76,7 +84,9 @@ export function VerifyEmailView({
           setCallbackMessage(err.message);
         } else {
           setCallbackState('invalid');
-          setCallbackMessage('We could not verify this link. Request a new one below.');
+          setCallbackMessage(
+            'We could not verify this link. Request a new one below.',
+          );
         }
       });
 
@@ -98,7 +108,7 @@ export function VerifyEmailView({
       }
       setResendFeedback({
         tone: 'success',
-        text: 'A fresh verification email has been issued. Check your inbox (and spam folder).',
+        text: 'A fresh verification link has been issued. Check your inbox (and spam folder).',
       });
     } catch (err) {
       setResendFeedback({
@@ -115,53 +125,32 @@ export function VerifyEmailView({
 
   // Callback Mode (user followed ?token=... link)
   if (token) {
+    if (callbackState === 'verified') {
+      return (
+        <div className="min-h-screen bg-[#030914]">
+          <WelcomeModal
+            firstName={verifiedFirstName}
+            onContinueToKyc={() => onNavigate('/onboarding')}
+            onGoToDashboard={() => onNavigate('/dashboard')}
+          />
+        </div>
+      );
+    }
+
     return (
       <AuthShell
-        title="Email verification"
+        title="Verify Your Email"
         subtitle="Confirming ownership of your email address before unlocking profile setup."
         onNavigate={onNavigate}
       >
         {callbackState === 'verifying' && (
           <div className="py-8 text-center space-y-3">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-blue-50 text-blue-600">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#EDF6FF] dark:bg-[#132944] text-[#0F84D4] dark:text-[#55BCFB]">
               <RefreshCw className="h-5 w-5 animate-spin" aria-hidden="true" />
             </div>
-            <p className="text-sm font-medium text-slate-800">
+            <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
               Validating your verification link...
             </p>
-          </div>
-        )}
-
-        {callbackState === 'verified' && (
-          <div className="space-y-5">
-            <div className="flex items-start gap-3">
-              <CheckCircle2
-                className="mt-0.5 h-6 w-6 shrink-0 text-emerald-600"
-                aria-hidden="true"
-              />
-              <div>
-                <h3 className="font-display text-base font-bold text-slate-900">
-                  Email verified successfully
-                </h3>
-                <p className="mt-1 text-sm text-slate-600 leading-relaxed">
-                  {callbackMessage}
-                </p>
-              </div>
-            </div>
-
-            <AlertBanner tone="info">
-              Email verification activates your account sign-in only. Identity
-              verification (KYC) is still required before financial features are
-              enabled.
-            </AlertBanner>
-
-            <Button
-              className="w-full"
-              onClick={() => onNavigate('/onboarding')}
-            >
-              <span>Continue to Profile Basics</span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </Button>
           </div>
         )}
 
@@ -169,29 +158,32 @@ export function VerifyEmailView({
           <div className="space-y-5">
             <div className="flex items-start gap-3">
               <XCircle
-                className="mt-0.5 h-6 w-6 shrink-0 text-red-600"
+                className="mt-0.5 h-6 w-6 shrink-0 text-red-600 dark:text-red-400"
                 aria-hidden="true"
               />
               <div>
-                <h3 className="font-display text-base font-bold text-slate-900">
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
                   {callbackState === 'expired'
                     ? 'Verification link expired'
                     : 'Invalid verification link'}
                 </h3>
-                <p className="mt-1 text-sm text-slate-600 leading-relaxed">
+                <p className="mt-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                   {callbackMessage}
                 </p>
               </div>
             </div>
 
-            <form onSubmit={handleResend} className="space-y-3 border-t border-slate-200 pt-5">
+            <form
+              onSubmit={handleResend}
+              className="space-y-3 border-t border-slate-100 dark:border-[#22344D] pt-5"
+            >
               {resendFeedback && (
                 <AlertBanner tone={resendFeedback.tone}>
                   {resendFeedback.text}
                 </AlertBanner>
               )}
               <div>
-                <Label htmlFor="resend-verify-email">Email address</Label>
+                <Label htmlFor="resend-verify-email">Email Address</Label>
                 <Input
                   id="resend-verify-email"
                   type="email"
@@ -208,7 +200,7 @@ export function VerifyEmailView({
                 isLoading={resending}
                 loadingLabel="Sending new link..."
               >
-                Request new verification link
+                Request New Verification Link
               </Button>
             </form>
           </div>
@@ -217,11 +209,11 @@ export function VerifyEmailView({
     );
   }
 
-  // Waiting-for-verification state
+  // Waiting-for-verification state (Figma P09 adapted for real token-link verification)
   return (
     <AuthShell
-      title="Check your email"
-      subtitle="Verify your email address before continuing to Profile Basics."
+      title="Verify Your Email"
+      subtitle="Open the one-time confirmation link we sent to your inbox to activate your account."
       onNavigate={onNavigate}
       footer={
         authContext ? (
@@ -231,7 +223,7 @@ export function VerifyEmailView({
               await logout();
               onNavigate('/login');
             }}
-            className="text-sm font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+            className="text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
           >
             Sign out and use a different email
           </button>
@@ -239,7 +231,7 @@ export function VerifyEmailView({
           <button
             type="button"
             onClick={() => onNavigate('/login')}
-            className="text-sm font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+            className="text-sm font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
           >
             Return to sign in
           </button>
@@ -247,39 +239,37 @@ export function VerifyEmailView({
       }
     >
       <div className="space-y-5">
-        <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+        <div className="paysplit-ice-card rounded-xl p-4 flex items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white dark:bg-[#152842] text-[#0F84D4] dark:text-[#55BCFB] border border-[#DCEBFF] dark:border-[#24446B]">
             <Mail className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <p className="text-sm font-semibold text-slate-900">
-              Verification link sent
+            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Confirmation link sent
             </p>
-            <p className="mt-1 text-sm text-slate-600 leading-relaxed">
-              We sent a one-time confirmation link to{' '}
-              <span className="font-semibold text-slate-900">
+            <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Check{' '}
+              <span className="font-semibold text-slate-900 dark:text-white">
                 {authContext?.profile.email ?? 'your email address'}
-              </span>
-              . Unverified accounts cannot complete profile setup.
+              </span>{' '}
+              and click the verification link. Unverified accounts cannot access
+              profile setup or KYC.
             </p>
           </div>
         </div>
 
         {previewVerificationPath && (
-          <AlertBanner
-            tone="info"
-            title="Preview environment delivery"
-          >
+          <AlertBanner tone="info" title="Development preview delivery">
             <p className="text-xs leading-relaxed">
-              Outbound SMTP is not configured in this preview environment. You
-              can test the server-side verification callback directly:
+              Email preview mode is active in this environment. You can complete
+              server-side token verification directly:
             </p>
             <Button
               size="sm"
               className="mt-3"
               onClick={() => onNavigate(previewVerificationPath)}
             >
-              Open verification link
+              Open Verification Link
             </Button>
           </AlertBanner>
         )}
@@ -290,10 +280,13 @@ export function VerifyEmailView({
           </AlertBanner>
         )}
 
-        <form onSubmit={handleResend} className="space-y-3 border-t border-slate-200 pt-5">
+        <form
+          onSubmit={handleResend}
+          className="space-y-3 border-t border-slate-100 dark:border-[#22344D] pt-5"
+        >
           {!authContext && (
             <div>
-              <Label htmlFor="pending-resend-email">Email address</Label>
+              <Label htmlFor="pending-resend-email">Email Address</Label>
               <Input
                 id="pending-resend-email"
                 type="email"
@@ -312,9 +305,9 @@ export function VerifyEmailView({
             isLoading={resending}
             loadingLabel="Sending..."
           >
-            Resend verification email
+            Resend Verification Link
           </Button>
-          <p className="text-xs text-slate-500 text-center">
+          <p className="text-xs text-slate-600 dark:text-slate-400 text-center">
             Limited to 3 resend attempts every 15 minutes to protect your
             account.
           </p>

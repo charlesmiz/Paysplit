@@ -11,8 +11,15 @@ import {
   salaryCollectionAccounts,
   userRoles,
 } from '../../db/schema.ts';
-import { evaluateFinancialEligibility } from '../../lib/security/access-control.ts';
-import { normalizeAndValidatePhone } from '../../shared/constants/countries.ts';
+import {
+  evaluateFinancialEligibility,
+  resolveNextOnboardingStep,
+} from '../../lib/security/access-control.ts';
+import {
+  getCountryByCode,
+  normalizeAndValidatePhone,
+  normalizeCountryCode,
+} from '../../shared/constants/countries.ts';
 import type {
   AuthenticatedContextDTO,
   UserRole,
@@ -251,10 +258,17 @@ export async function updateOwnProfile(
   },
 ): Promise<AuthenticatedContextDTO> {
   try {
+    const canonicalCountry = input.countryCode
+      ? normalizeCountryCode(input.countryCode)
+      : undefined;
+    if (input.countryCode && !canonicalCountry) {
+      throw new Error('Please select a valid supported country.');
+    }
+
     let normalizedPhone: string | undefined;
-    if (input.phoneNumber && input.countryCode) {
+    if (input.phoneNumber && canonicalCountry) {
       const checked = normalizeAndValidatePhone(
-        input.countryCode,
+        canonicalCountry,
         input.phoneNumber,
       );
       if (!checked.valid) {
@@ -263,21 +277,98 @@ export async function updateOwnProfile(
       normalizedPhone = checked.e164;
     }
 
-    const updated = await withActorDbContext(actor, async (tx) => {
+    const now = new Date();
+    const existing = await getAuthenticatedContextByProfileId(
+      actor.profileId,
+      actor,
+    );
+    if (!existing) {
+      throw new Error('Profile not found.');
+    }
+
+    const effectiveCountryCode = canonicalCountry ?? existing.profile.countryCode;
+    const effectivePhone = normalizedPhone ?? existing.profile.phoneNumber;
+    const countryMeta = effectiveCountryCode
+      ? getCountryByCode(effectiveCountryCode)
+      : undefined;
+    const shouldMarkProfileBasicsCompleted = Boolean(
+      existing.onboarding.emailVerified &&
+        countryMeta &&
+        effectivePhone &&
+        !existing.onboarding.profileBasicsCompleted,
+    );
+
+    await withActorDbContext(actor, async (tx) => {
       await tx
         .update(profiles)
         .set({
           firstName: input.firstName,
           lastName: input.lastName,
-          ...(input.countryCode ? { countryCode: input.countryCode } : {}),
+          ...(canonicalCountry ? { countryCode: canonicalCountry } : {}),
           ...(normalizedPhone ? { phoneNumber: normalizedPhone } : {}),
-          updatedAt: new Date(),
+          updatedAt: now,
         })
         .where(eq(profiles.id, actor.profileId));
 
-      return queryContextInTx(tx, actor.profileId);
+      if (shouldMarkProfileBasicsCompleted) {
+        const nextStep = resolveNextOnboardingStep({
+          emailVerified: existing.onboarding.emailVerified,
+          profileBasicsCompleted: true,
+          kycIdentityCompleted: existing.onboarding.kycIdentityCompleted,
+          kycLivenessCompleted: existing.onboarding.kycLivenessCompleted,
+        });
+        await tx
+          .update(onboardingProgress)
+          .set({
+            profileBasicsCompleted: true,
+            profileBasicsSkipped: false,
+            currentStep: nextStep,
+            updatedAt: now,
+          })
+          .where(eq(onboardingProgress.profileId, actor.profileId));
+      }
     });
 
+    // Keep server-controlled currency (before account provisioning) and initial KYC status in sync
+    if (countryMeta) {
+      await withSystemAuthDbContext(async (tx) => {
+        if (
+          existing.salaryAccount.status === 'not_provisioned' ||
+          existing.salaryAccount.status === 'pending_kyc'
+        ) {
+          await tx
+            .update(salaryCollectionAccounts)
+            .set({
+              currency: countryMeta.currency,
+              status:
+                shouldMarkProfileBasicsCompleted &&
+                existing.salaryAccount.status === 'not_provisioned'
+                  ? 'pending_kyc'
+                  : existing.salaryAccount.status,
+              updatedAt: now,
+            })
+            .where(eq(salaryCollectionAccounts.profileId, actor.profileId));
+        }
+
+        if (
+          shouldMarkProfileBasicsCompleted &&
+          existing.kyc.status === 'not_started'
+        ) {
+          await tx
+            .update(kycVerifications)
+            .set({
+              status: 'pending_submission',
+              updatedAt: now,
+            })
+            .where(eq(kycVerifications.profileId, actor.profileId));
+        }
+      });
+    }
+
+    const updated = await getAuthenticatedContextByProfileId(
+      actor.profileId,
+      actor,
+    );
     if (!updated) {
       throw new Error('Profile not found.');
     }

@@ -3,11 +3,18 @@ import {
   ArrowRight,
   Building2,
   Check,
+  ChevronRight,
   Copy,
+  HelpCircle,
+  KeyRound,
+  Mail,
+  Moon,
   ShieldCheck,
+  Sun,
   Wallet,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
+import { useTheme } from '../../context/ThemeContext.tsx';
 import {
   ApiRequestError,
   authApi,
@@ -34,17 +41,19 @@ import {
   AlertBanner,
   Button,
   FieldError,
+  IceCard,
   Input,
   Label,
   Select,
   Skeleton,
   Surface,
 } from '../ui/primitives.tsx';
+import { getWalletPastelTheme } from '../ui/walletTheme.tsx';
 
 /**
- * Figma p42: Profile & Setting
- * - Left column: Profile summary card, Dedicated Salary Collection Account card (HePaid), Wallets summary
- * - Right column: Personal Details form, Salary Income Source form, Access & Eligibility Controls
+ * Figma P42: Profile & Settings
+ * - Left column: IceCard profile summary, Dedicated HePaid Salary Account, pastel My Wallets, Here to help card
+ * - Right column: Personal Details form, Salary Income Source form, Access & Account Security
  */
 export function SettingsView({
   onNavigate,
@@ -52,6 +61,7 @@ export function SettingsView({
   onNavigate: (path: string) => void;
 }) {
   const { authContext, setAuthContext } = useAuth();
+  const { theme, setTheme } = useTheme();
 
   const [firstName, setFirstName] = React.useState(
     authContext?.profile.firstName ?? '',
@@ -60,11 +70,24 @@ export function SettingsView({
     authContext?.profile.lastName ?? '',
   );
   const [countryCode, setCountryCode] = React.useState(
-    authContext?.profile.countryCode ?? 'NG',
+    authContext?.profile.countryCode ?? '',
   );
   const [phoneNumber, setPhoneNumber] = React.useState(
     authContext?.profile.phoneNumber ?? '',
   );
+
+  React.useEffect(() => {
+    if (!authContext) return;
+    setFirstName(authContext.profile.firstName);
+    setLastName(authContext.profile.lastName);
+    setCountryCode(authContext.profile.countryCode ?? '');
+    setPhoneNumber(authContext.profile.phoneNumber ?? '');
+  }, [
+    authContext?.profile.firstName,
+    authContext?.profile.lastName,
+    authContext?.profile.countryCode,
+    authContext?.profile.phoneNumber,
+  ]);
 
   const [fieldErrors, setFieldErrors] = React.useState<
     Record<string, string[]>
@@ -75,7 +98,7 @@ export function SettingsView({
   } | null>(null);
   const [saving, setSaving] = React.useState(false);
 
-  // Salary income source state (Figma p42)
+  // Salary income source state (Figma P42)
   const [salaryProfile, setSalaryProfile] =
     React.useState<SalaryProfileDTO | null>(null);
   const [employerName, setEmployerName] = React.useState('');
@@ -89,7 +112,7 @@ export function SettingsView({
     text: string;
   } | null>(null);
 
-  // Wallets summary (Figma p42)
+  // Wallets summary (Figma P42)
   const [wallets, setWallets] = React.useState<WalletDTO[]>([]);
   const [walletsLoading, setWalletsLoading] = React.useState(true);
 
@@ -139,8 +162,8 @@ export function SettingsView({
 
   if (!authContext) return null;
 
-  const selectedCountry =
-    getCountryByCode(countryCode) ?? SUPPORTED_COUNTRIES[0];
+  const selectedCountry = getCountryByCode(countryCode) ?? null;
+  const savedCountry = getCountryByCode(authContext.profile.countryCode) ?? null;
   const initials =
     `${authContext.profile.firstName.charAt(0)}${authContext.profile.lastName.charAt(0)}`.toUpperCase();
   const shortAccountId = `PS-${authContext.profile.id.slice(0, 8).toUpperCase()}`;
@@ -168,7 +191,7 @@ export function SettingsView({
     const parsed = profileUpdateSchema.safeParse({
       firstName,
       lastName,
-      countryCode,
+      countryCode: countryCode || undefined,
       phoneNumber: phoneNumber.trim() ? phoneNumber : undefined,
     });
 
@@ -261,32 +284,48 @@ export function SettingsView({
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+        <nav
+          aria-label="Breadcrumb"
+          className="mb-1.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+        >
+          <button
+            type="button"
+            onClick={() => onNavigate('/dashboard')}
+            className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+          >
+            Dashboard
+          </button>
+          <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+          <span className="font-medium text-slate-800 dark:text-slate-200">
+            Settings
+          </span>
+        </nav>
+        <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
           Profile &amp; Settings
         </h1>
-        <p className="mt-1 text-sm text-slate-600">
+        <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
           Manage your identity details, dedicated HePaid salary collection
           account, and expected monthly salary schedule.
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column (Figma p42): Profile Summary + Dedicated Salary Account + Wallets */}
+        {/* Left Column (Figma P42): IceCard Profile + Salary Account + Pastel Wallets + Appearance + Here to Help */}
         <div className="lg:col-span-4 space-y-6">
           {/* Profile Card */}
-          <Surface className="p-6">
+          <IceCard className="p-6">
             <div className="flex items-center gap-3.5">
-              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#0B1E3D] text-lg font-bold text-white">
+              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#0B1E3D] dark:bg-[#38BDF8] text-lg font-bold text-white dark:text-[#030F1D]">
                 {initials}
               </div>
               <div className="min-w-0">
-                <h2 className="font-display text-lg font-bold text-slate-900 truncate">
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white truncate">
                   {authContext.profile.firstName} {authContext.profile.lastName}
                 </h2>
-                <p className="text-xs text-slate-500 truncate">
+                <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
                   {authContext.profile.email}
                 </p>
-                <p className="mt-1 text-xs font-semibold text-blue-700">
+                <p className="mt-1 text-xs font-semibold text-[#0B6FB5] dark:text-[#55BCFB]">
                   {authContext.kyc.overallStatus === 'APPROVED'
                     ? `${authContext.kyc.tier.replace('_', ' ').toUpperCase()} · Verified`
                     : `KYC: ${authContext.kyc.overallStatus.replace(/_/g, ' ')}`}
@@ -294,19 +333,21 @@ export function SettingsView({
               </div>
             </div>
 
-            <dl className="mt-5 pt-4 border-t border-slate-100 space-y-2.5 text-xs">
+            <dl className="mt-5 pt-4 border-t border-[#CBE4FF]/80 dark:border-[#1E3A5F] space-y-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-slate-500">Account ID</dt>
-                <dd className="flex items-center gap-1.5 font-mono font-medium text-slate-800">
+                <dt className="text-slate-600 dark:text-slate-400">
+                  Account ID
+                </dt>
+                <dd className="flex items-center gap-1.5 font-mono font-semibold text-slate-900 dark:text-slate-100">
                   <span>{shortAccountId}</span>
                   <button
                     type="button"
                     onClick={() => void copyText(shortAccountId, 'id')}
-                    className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600 cursor-pointer"
+                    className="rounded p-1 text-slate-500 dark:text-slate-300 hover:bg-white dark:hover:bg-[#19304E] hover:text-[#0F84D4] dark:hover:text-[#55BCFB] cursor-pointer"
                     aria-label="Copy Account ID"
                   >
                     {copiedId ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
@@ -314,14 +355,20 @@ export function SettingsView({
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-slate-500">Operating Country</dt>
-                <dd className="font-medium text-slate-800">
-                  {selectedCountry.name} ({selectedCountry.currency})
+                <dt className="text-slate-600 dark:text-slate-400">
+                  Operating Country
+                </dt>
+                <dd className="font-medium text-slate-900 dark:text-slate-100">
+                  {savedCountry
+                    ? `${savedCountry.name} (${savedCountry.currency})`
+                    : 'Not set yet'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-slate-500">Member Since</dt>
-                <dd className="font-mono text-slate-800">
+                <dt className="text-slate-600 dark:text-slate-400">
+                  Member Since
+                </dt>
+                <dd className="font-mono text-slate-900 dark:text-slate-100">
                   {formatShortDate(authContext.profile.createdAt)}
                 </dd>
               </div>
@@ -329,7 +376,7 @@ export function SettingsView({
 
             {authContext.kyc.overallStatus !== 'APPROVED' && (
               <Button
-                variant="outline"
+                variant="primary"
                 size="sm"
                 className="mt-4 w-full"
                 onClick={() => onNavigate('/onboarding')}
@@ -338,31 +385,33 @@ export function SettingsView({
                 <span>Complete Identity &amp; Liveness KYC</span>
               </Button>
             )}
-          </Surface>
+          </IceCard>
 
-          {/* Dedicated Salary Collection Account Card (HePaid — Figma p42 Account Details) */}
+          {/* Dedicated Salary Collection Account Card (HePaid) */}
           <Surface className="p-6 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Building2
-                  className="h-4 w-4 text-blue-600"
+                  className="h-4 w-4 text-[#0F84D4] dark:text-[#55BCFB]"
                   aria-hidden="true"
                 />
-                <h2 className="font-display text-sm font-bold text-slate-900">
+                <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
                   Salary Collection Account
                 </h2>
               </div>
-              <span className="text-xs font-semibold capitalize text-slate-600">
+              <span className="rounded-full bg-[#EDF6FF] dark:bg-[#132944] px-2.5 py-0.5 text-[11px] font-semibold capitalize text-[#0B6FB5] dark:text-[#7DD3FC]">
                 {authContext.salaryAccount.status.replace(/_/g, ' ')}
               </span>
             </div>
 
             {authContext.salaryAccount.status === 'active' &&
             authContext.salaryAccount.accountNumber ? (
-              <dl className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2 text-xs">
+              <dl className="rounded-xl border border-[#CBE4FF] dark:border-[#1E446E] bg-[#F5FAFF] dark:bg-[#102138] p-3.5 space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-500">Account Number</dt>
-                  <dd className="flex items-center gap-1.5 font-mono text-sm font-bold text-slate-900 tabular-nums">
+                  <dt className="text-slate-600 dark:text-slate-400">
+                    Account Number
+                  </dt>
+                  <dd className="flex items-center gap-1.5 font-mono text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
                     <span>{authContext.salaryAccount.accountNumber}</span>
                     <button
                       type="button"
@@ -372,11 +421,11 @@ export function SettingsView({
                           'account',
                         )
                       }
-                      className="rounded p-1 text-slate-500 hover:bg-white hover:text-blue-600 cursor-pointer"
+                      className="rounded p-1 text-slate-500 dark:text-slate-300 hover:bg-white dark:hover:bg-[#19304E] hover:text-[#0F84D4] dark:hover:text-[#55BCFB] cursor-pointer"
                       aria-label="Copy salary account number"
                     >
                       {copiedAccount ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                        <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
@@ -384,20 +433,24 @@ export function SettingsView({
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-500">Account Name</dt>
-                  <dd className="font-medium text-slate-900 text-right">
+                  <dt className="text-slate-600 dark:text-slate-400">
+                    Account Name
+                  </dt>
+                  <dd className="font-medium text-slate-900 dark:text-slate-100 text-right">
                     {authContext.salaryAccount.accountName}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-500">Bank Name</dt>
-                  <dd className="font-medium text-slate-900 text-right">
+                  <dt className="text-slate-600 dark:text-slate-400">
+                    Bank Name
+                  </dt>
+                  <dd className="font-medium text-slate-900 dark:text-slate-100 text-right">
                     {authContext.salaryAccount.bankName}
                   </dd>
                 </div>
               </dl>
             ) : (
-              <p className="text-xs text-slate-600 leading-relaxed">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 {authContext.kyc.overallStatus === 'APPROVED'
                   ? 'Your Nigerian KYC is approved. Provision your dedicated HePaid NGN salary collection account to receive inflows directly from your employer.'
                   : 'Complete Nigerian KYC (BVN or NIN + Biometric Liveness + Face Match) to unlock your dedicated HePaid salary collection account.'}
@@ -420,19 +473,22 @@ export function SettingsView({
             </Button>
           </Surface>
 
-          {/* Wallets Summary Card (Figma p42) */}
+          {/* Pastel My Wallets Summary Card (Figma P42) */}
           <Surface className="p-6 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Wallet className="h-4 w-4 text-blue-600" aria-hidden="true" />
-                <h2 className="font-display text-sm font-bold text-slate-900">
+                <Wallet
+                  className="h-4 w-4 text-[#0F84D4] dark:text-[#55BCFB]"
+                  aria-hidden="true"
+                />
+                <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
                   My Wallets
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={() => onNavigate('/destinations')}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
               >
                 <span>Manage</span>
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -441,50 +497,120 @@ export function SettingsView({
 
             {walletsLoading ? (
               <div className="space-y-2.5">
-                <Skeleton className="h-11 w-full rounded-lg" />
-                <Skeleton className="h-11 w-full rounded-lg" />
+                <Skeleton className="h-12 w-full rounded-xl" />
+                <Skeleton className="h-12 w-full rounded-xl" />
               </div>
             ) : wallets.length === 0 ? (
-              <p className="text-xs text-slate-500 leading-relaxed">
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                 No destination wallets created yet. Create savings, rent, or
                 bills wallets under Destinations.
               </p>
             ) : (
-              <ul className="divide-y divide-slate-100">
-                {wallets.slice(0, 4).map((w) => (
-                  <li
-                    key={w.id}
-                    className="py-2.5 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className="h-2.5 w-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: w.accentColor }}
-                      />
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-slate-900 truncate">
-                          {w.name}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          {w.category}
-                        </p>
+              <div className="space-y-2.5">
+                {wallets.slice(0, 4).map((w) => {
+                  const theme = getWalletPastelTheme(w.accentColor);
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => onNavigate(`/destinations?wallet=${w.id}`)}
+                      className={`w-full rounded-xl border p-3 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${theme.surface}`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: w.accentColor }}
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {w.name}
+                          </p>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                            {w.category}
+                          </p>
+                        </div>
                       </div>
-                    </div>
-                    <span className="font-mono text-xs font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                      {formatNgnFromMinor(w.balanceMinor)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
+                      <span className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                        {formatNgnFromMinor(w.balanceMinor)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             )}
+          </Surface>
+
+          {/* Appearance Theme Preference */}
+          <Surface className="p-6 space-y-3">
+            <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+              Appearance
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Choose how PaySplit looks on this browser. Saved automatically.
+            </p>
+            <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 dark:bg-[#0B1424] p-1">
+              <button
+                type="button"
+                onClick={() => setTheme('light')}
+                aria-pressed={theme === 'light'}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  theme === 'light'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Sun className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+                <span>Light</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTheme('dark')}
+                aria-pressed={theme === 'dark'}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  theme === 'dark'
+                    ? 'bg-[#1B2E4B] text-white shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Moon className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                <span>Dark</span>
+              </button>
+            </div>
+          </Surface>
+
+          {/* Figma P42: Here to help card */}
+          <Surface className="p-6 space-y-3">
+            <div className="flex items-center gap-2">
+              <HelpCircle
+                className="h-4 w-4 text-[#0F84D4] dark:text-[#55BCFB]"
+                aria-hidden="true"
+              />
+              <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Here to help
+              </h2>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Need assistance with Nigerian BVN/NIN verification, HePaid salary
+              inflows, or split rule execution? Reach our compliance and
+              operations team directly.
+            </p>
+            <div className="rounded-xl border border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] px-3.5 py-2.5 text-xs flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200">
+                <Mail className="h-3.5 w-3.5 text-slate-400" />
+                <span>support@paysplit.ng</span>
+              </span>
+              <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                Mon–Fri, WAT
+              </span>
+            </div>
           </Surface>
         </div>
 
-        {/* Right Column (Figma p42): Personal Details + Salary Income Source + Eligibility */}
+        {/* Right Column (Figma P42): Personal Details + Salary Income Source + Security & Eligibility */}
         <div className="lg:col-span-8 space-y-6">
           {/* Personal Details Form */}
           <Surface className="p-6 sm:p-8">
-            <h2 className="font-display text-base font-bold text-slate-900 pb-4 border-b border-slate-200">
+            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white pb-4 border-b border-slate-200 dark:border-[#22344D]">
               Personal Details
             </h2>
 
@@ -535,7 +661,7 @@ export function SettingsView({
                   disabled
                   className="mt-1.5"
                 />
-                <p className="mt-1 text-xs text-slate-500">
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
                   Verified on{' '}
                   <span className="font-mono tabular-nums">
                     {authContext.profile.emailVerifiedAt
@@ -551,10 +677,16 @@ export function SettingsView({
                   <Select
                     id="settings-country"
                     value={countryCode}
-                    onChange={(e) => setCountryCode(e.target.value)}
+                    onChange={(e) => {
+                      setCountryCode(e.target.value);
+                      setFieldErrors({});
+                    }}
                     hasError={Boolean(fieldErrors['countryCode'])}
                     className="mt-1.5"
                   >
+                    {!countryCode && (
+                      <option value="">Select your operating country</option>
+                    )}
                     {SUPPORTED_COUNTRIES.map((c) => (
                       <option key={c.code} value={c.code}>
                         {c.name} ({c.dialCode})
@@ -572,14 +704,27 @@ export function SettingsView({
                     value={phoneNumber}
                     onChange={(e) => setPhoneNumber(e.target.value)}
                     hasError={Boolean(fieldErrors['phoneNumber'])}
-                    placeholder={selectedCountry.exampleLocal}
+                    placeholder={
+                      selectedCountry?.exampleLocal ?? 'Enter mobile number'
+                    }
                     className="mt-1.5 font-mono tabular-nums"
                   />
                   <FieldError messages={fieldErrors['phoneNumber']} />
                 </div>
               </div>
 
-              <div className="pt-4 border-t border-slate-200 flex justify-end">
+              <div className="pt-4 border-t border-slate-200 dark:border-[#22344D] flex flex-wrap items-center justify-between gap-3">
+                {authContext.kyc.overallStatus !== 'APPROVED' && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onNavigate('/onboarding/kyc')}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Continue to Identity Verification</span>
+                  </Button>
+                )}
                 <Button
                   type="submit"
                   isLoading={saving}
@@ -591,13 +736,13 @@ export function SettingsView({
             </form>
           </Surface>
 
-          {/* Salary Income Source Form (Figma p42) */}
+          {/* Salary Income Source Form (Figma P42) */}
           <Surface className="p-6 sm:p-8">
-            <div className="pb-4 border-b border-slate-200">
-              <h2 className="font-display text-base font-bold text-slate-900">
+            <div className="pb-4 border-b border-slate-200 dark:border-[#22344D]">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
                 Salary Income Source
               </h2>
-              <p className="mt-1 text-xs text-slate-500">
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
                 Set your expected monthly salary and payday so PaySplit can
                 project split rule allocations and upcoming split dates.
               </p>
@@ -673,7 +818,7 @@ export function SettingsView({
                 </div>
 
                 {salaryProfile?.updatedAt && (
-                  <p className="text-xs text-slate-500">
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
                     Last updated{' '}
                     <span className="font-mono">
                       {formatShortDate(salaryProfile.updatedAt)}
@@ -681,7 +826,7 @@ export function SettingsView({
                   </p>
                 )}
 
-                <div className="pt-4 border-t border-slate-200 flex justify-end">
+                <div className="pt-4 border-t border-slate-200 dark:border-[#22344D] flex justify-end">
                   <Button
                     type="submit"
                     isLoading={salarySaving}
@@ -694,40 +839,55 @@ export function SettingsView({
             )}
           </Surface>
 
-          {/* Access & Eligibility Controls */}
+          {/* Access, Eligibility & Account Security */}
           <Surface className="p-6 sm:p-8 space-y-5">
-            <h2 className="font-display text-base font-bold text-slate-900 pb-4 border-b border-slate-200">
-              Access &amp; Financial Eligibility Controls
-            </h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-[#22344D]">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Access, Security &amp; Financial Eligibility
+              </h2>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => onNavigate('/forgot-password')}
+              >
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reset Password</span>
+              </Button>
+            </div>
 
             <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-              <div className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-                <dt className="text-xs text-slate-500">Authorisation Role</dt>
-                <dd className="mt-1 font-semibold text-slate-900 capitalize">
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#22344D] bg-[#F8FAFC] dark:bg-[#0B1424] p-3.5">
+                <dt className="text-xs text-slate-600 dark:text-slate-400">
+                  Authorisation Role
+                </dt>
+                <dd className="mt-1 font-semibold text-slate-900 dark:text-slate-100 capitalize">
                   {authContext.role.replace('_', ' ')}
                 </dd>
               </div>
-              <div className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-                <dt className="text-xs text-slate-500">Account Status</dt>
-                <dd className="mt-1 font-semibold text-slate-900 capitalize">
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#22344D] bg-[#F8FAFC] dark:bg-[#0B1424] p-3.5">
+                <dt className="text-xs text-slate-600 dark:text-slate-400">
+                  Account Status
+                </dt>
+                <dd className="mt-1 font-semibold text-slate-900 dark:text-slate-100 capitalize">
                   {authContext.profile.accountStatus.replace(/_/g, ' ')}
                 </dd>
               </div>
-              <div className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-                <dt className="text-xs text-slate-500">
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#22344D] bg-[#F8FAFC] dark:bg-[#0B1424] p-3.5">
+                <dt className="text-xs text-slate-600 dark:text-slate-400">
                   Receive Salary Inflows
                 </dt>
-                <dd className="mt-1 font-semibold text-slate-900">
+                <dd className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
                   {authContext.financialEligibility.canReceiveSalary
                     ? 'Active'
                     : 'Pending Activation'}
                 </dd>
               </div>
-              <div className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-                <dt className="text-xs text-slate-500">
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#22344D] bg-[#F8FAFC] dark:bg-[#0B1424] p-3.5">
+                <dt className="text-xs text-slate-600 dark:text-slate-400">
                   Automated Split Execution
                 </dt>
-                <dd className="mt-1 font-semibold text-slate-900">
+                <dd className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
                   {authContext.financialEligibility.canExecuteSplits
                     ? 'Permitted'
                     : 'Restricted'}
@@ -736,11 +896,11 @@ export function SettingsView({
             </dl>
 
             {authContext.financialEligibility.blockers.length > 0 && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4">
-                <p className="text-xs font-semibold text-amber-900">
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/45 p-4">
+                <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
                   Remaining Eligibility Gates
                 </p>
-                <ul className="mt-2 space-y-1 text-xs text-amber-800">
+                <ul className="mt-2 space-y-1 text-xs text-amber-800 dark:text-amber-100">
                   {authContext.financialEligibility.blockers.map((blocker) => (
                     <li key={blocker} className="capitalize">
                       · {blocker.replace(/_/g, ' ')}

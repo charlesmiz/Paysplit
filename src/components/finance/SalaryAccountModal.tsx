@@ -34,6 +34,12 @@ export function SalaryAccountModal({
   const [loading, setLoading] = React.useState(false);
   const [provisioning, setProvisioning] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [reconciling, setReconciling] = React.useState(false);
+  const [reconcileNotice, setReconcileNotice] = React.useState<{
+    tone: 'success' | 'info' | 'warning';
+    title: string;
+    message: string;
+  } | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState(false);
 
@@ -56,6 +62,7 @@ export function SalaryAccountModal({
 
   React.useEffect(() => {
     if (open) {
+      setReconcileNotice(null);
       void loadStatus();
     }
   }, [open, loadStatus]);
@@ -68,6 +75,7 @@ export function SalaryAccountModal({
   const handleProvision = async () => {
     setProvisioning(true);
     setError(null);
+    setReconcileNotice(null);
     try {
       const res = await salaryAccountApi.provision();
       setAuthContext(res.data);
@@ -103,6 +111,55 @@ export function SalaryAccountModal({
     }
   };
 
+  const handleCheckDeposits = async () => {
+    setReconciling(true);
+    setError(null);
+    setReconcileNotice(null);
+    try {
+      const res = await salaryAccountApi.reconcile();
+      const { reconciliation, salaryAccountStatus } = res.data;
+      setStatusData(salaryAccountStatus);
+      if (reconciliation.skippedDueToOverlap) {
+        setReconcileNotice({
+          tone: 'info',
+          title: 'Deposit Check Already In Progress',
+          message:
+            'A reconciliation run is already active for this salary account. Please wait a moment and try again.',
+        });
+      } else if (reconciliation.newlyCreditedCount > 0) {
+        setReconcileNotice({
+          tone: 'success',
+          title: `${reconciliation.newlyCreditedCount} New Deposit${reconciliation.newlyCreditedCount === 1 ? '' : 's'} Credited`,
+          message: `Confirmed and credited ${formatNgnFromMinor(reconciliation.newlyCreditedNetMinor)} to your PaySplit ledger.`,
+        });
+        onUpdated?.();
+      } else if (reconciliation.anomalyCount > 0) {
+        setReconcileNotice({
+          tone: 'warning',
+          title: 'No New Eligible Deposits Found',
+          message: `Scanned ${reconciliation.transactionsScanned} transaction${reconciliation.transactionsScanned === 1 ? '' : 's'} (${reconciliation.anomalyCount} flagged for review).`,
+        });
+      } else {
+        setReconcileNotice({
+          tone: 'info',
+          title: 'No New Deposits Found',
+          message:
+            reconciliation.pendingSkippedCount > 0
+              ? `No newly confirmed deposits yet (${reconciliation.pendingSkippedCount} still pending settlement at provider).`
+              : `Your PaySplit ledger is up to date (${reconciliation.transactionsScanned} provider transaction${reconciliation.transactionsScanned === 1 ? '' : 's'} checked).`,
+        });
+      }
+    } catch (err) {
+      setError(
+        err instanceof ApiRequestError
+          ? err.message
+          : 'Unable to check HePaid for new deposits right now.',
+      );
+    } finally {
+      setReconciling(false);
+    }
+  };
+
   const handleCopy = async () => {
     if (!account.accountNumber) return;
     try {
@@ -116,11 +173,11 @@ export function SalaryAccountModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/70 p-4 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl max-h-[90vh] overflow-y-auto"
+        className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] p-6 shadow-xl max-h-[90vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -128,14 +185,14 @@ export function SalaryAccountModal({
       >
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 dark:bg-[#132944] text-blue-600 dark:text-[#55BCFB]">
               <Building2 className="h-5 w-5" aria-hidden="true" />
             </div>
             <div>
-              <h2 className="font-display text-lg font-bold text-slate-900">
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
                 Dedicated Salary Collection Account
               </h2>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 Share these bank details with your employer payroll to receive
                 confirmed NGN salary deposits.
               </p>
@@ -144,7 +201,7 @@ export function SalaryAccountModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-[#192B47] hover:text-slate-600 dark:hover:text-white cursor-pointer"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -158,12 +215,21 @@ export function SalaryAccountModal({
             </AlertBanner>
           )}
 
+          {reconcileNotice && (
+            <AlertBanner
+              tone={reconcileNotice.tone}
+              title={reconcileNotice.title}
+            >
+              {reconcileNotice.message}
+            </AlertBanner>
+          )}
+
           {!kycApproved && (
             <AlertBanner tone="warning" title="KYC Verification Required First">
               <p>
-                Pass Nigerian BVN or NIN verification, biometric liveness, and
-                face matching before PaySplit can issue your dedicated HePaid
-                collection account.
+                Pass Nigerian BVN, NIN, or Nigerian Passport verification,
+                biometric liveness, and face matching before PaySplit can issue
+                your dedicated HePaid collection account.
               </p>
               <Button
                 size="sm"
@@ -198,30 +264,30 @@ export function SalaryAccountModal({
             )}
 
           {account.status === 'active' && account.accountNumber ? (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-5 space-y-4">
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/40 dark:bg-emerald-950/35 p-5 space-y-4">
               <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                   Active Dedicated NUBAN ({account.currency})
                 </span>
-                <span className="font-mono text-xs text-slate-500">
+                <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                   {account.providerName?.toUpperCase() ?? 'HEPAID'}
                 </span>
               </div>
 
               <dl className="space-y-3 text-sm">
-                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-100">
-                  <dt className="text-slate-600">Account Number</dt>
-                  <dd className="flex items-center gap-2 font-mono text-base font-bold text-slate-900 tabular-nums">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-100 dark:border-emerald-900/60">
+                  <dt className="text-slate-600 dark:text-slate-300">Account Number</dt>
+                  <dd className="flex items-center gap-2 font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
                     <span>{account.accountNumber}</span>
                     <button
                       type="button"
                       onClick={() => void handleCopy()}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-sans font-medium text-slate-700 hover:text-blue-600 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-[#263B59] bg-white dark:bg-[#0F1A2B] px-2 py-1 text-xs font-sans font-medium text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-[#55BCFB] cursor-pointer"
                     >
                       {copied ? (
                         <>
-                          <Check className="h-3.5 w-3.5 text-emerald-600" />
+                          <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                           <span>Copied</span>
                         </>
                       ) : (
@@ -233,47 +299,58 @@ export function SalaryAccountModal({
                     </button>
                   </dd>
                 </div>
-                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-100">
-                  <dt className="text-slate-600">Account Name</dt>
-                  <dd className="font-semibold text-slate-900 text-right">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-100 dark:border-emerald-900/60">
+                  <dt className="text-slate-600 dark:text-slate-300">Account Name</dt>
+                  <dd className="font-semibold text-slate-900 dark:text-white text-right">
                     {account.accountName}
                   </dd>
                 </div>
-                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-100">
-                  <dt className="text-slate-600">Bank Name</dt>
-                  <dd className="font-semibold text-slate-900 text-right">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-100 dark:border-emerald-900/60">
+                  <dt className="text-slate-600 dark:text-slate-300">Bank Name</dt>
+                  <dd className="font-semibold text-slate-900 dark:text-white text-right">
                     {account.bankName}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-600">Confirmed Balance</dt>
-                  <dd className="font-mono font-bold text-slate-900 tabular-nums">
+                  <dt className="text-slate-600 dark:text-slate-300">Confirmed Balance</dt>
+                  <dd className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
                     {formatNgnFromMinor(statusData?.confirmedBalanceMinor ?? 0)}
                   </dd>
                 </div>
               </dl>
 
-              <div className="flex items-center justify-between pt-2">
-                <p className="text-xs text-slate-500">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
                   Provisioned: {formatDateTime(account.provisionedAt)}
                 </p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  isLoading={refreshing}
-                  loadingLabel="Syncing..."
-                  onClick={() => void handleRefresh()}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Sync Status</span>
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    isLoading={refreshing}
+                    loadingLabel="Syncing..."
+                    onClick={() => void handleRefresh()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Sync Status</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    isLoading={reconciling}
+                    loadingLabel="Checking..."
+                    onClick={() => void handleCheckDeposits()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Check for Deposits</span>
+                  </Button>
+                </div>
               </div>
             </div>
           ) : (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 space-y-3">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <div className="rounded-xl border border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] p-5 space-y-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
                 <ShieldAlert
-                  className="h-4 w-4 text-slate-500"
+                  className="h-4 w-4 text-slate-500 dark:text-slate-400"
                   aria-hidden="true"
                 />
                 <span>
@@ -284,9 +361,9 @@ export function SalaryAccountModal({
                 </span>
               </div>
               {account.failureReason && (
-                <p className="text-xs text-red-600">{account.failureReason}</p>
+                <p className="text-xs text-red-600 dark:text-red-400">{account.failureReason}</p>
               )}
-              <p className="text-xs text-slate-600 leading-relaxed">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 PaySplit collects your salary directly into a dedicated NGN
                 collection account rather than debiting your personal bank card.
                 Deposits confirmed via HePaid webhooks automatically credit your
@@ -310,25 +387,25 @@ export function SalaryAccountModal({
 
           {statusData && statusData.recentInflows.length > 0 && (
             <div className="space-y-2 pt-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                 Recent Confirmed Inflows
               </h3>
-              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+              <div className="divide-y divide-slate-100 dark:divide-[#1E304A] rounded-xl border border-slate-200 dark:border-[#22344D]">
                 {statusData.recentInflows.slice(0, 5).map((inf) => (
                   <div
                     key={inf.id}
                     className="flex items-center justify-between px-3.5 py-2.5 text-xs"
                   >
                     <div>
-                      <p className="font-semibold text-slate-900">
+                      <p className="font-semibold text-slate-900 dark:text-white">
                         {inf.payerName ?? 'Employer Payroll Deposit'}
                       </p>
-                      <p className="font-mono text-[11px] text-slate-500">
+                      <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                         {inf.providerTransactionRef} ·{' '}
                         {formatDateTime(inf.confirmedAt ?? inf.createdAt)}
                       </p>
                     </div>
-                    <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                    <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
                       +{formatNgnFromMinor(inf.amountMinor)}
                     </span>
                   </div>

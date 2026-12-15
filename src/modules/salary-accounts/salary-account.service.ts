@@ -13,6 +13,7 @@ import {
 } from '../../db/schema.ts';
 import { redactSensitiveText } from '../../lib/security/redaction.ts';
 import type {
+  AdminSandboxDepositResultDTO,
   AuthenticatedContextDTO,
   SalaryAccountStatusResponseDTO,
   SalaryInflowDTO,
@@ -987,3 +988,260 @@ export async function processHePaidWebhook(
     };
   });
 }
+
+export const SANDBOX_ADMIN_DEPOSIT_PROVIDER = 'sandbox_admin_deposit' as const;
+export const SANDBOX_ADMIN_DEPOSIT_SIMULATED_LABEL =
+  'Simulated Pay-In — Not an actual HePaid payment.';
+
+/**
+ * Strictly fails closed whenever NODE_ENV === 'production' OR HEPAID_ENV === 'production'.
+ * Internal sandbox test deposits are only permitted in non-production sandbox/dev/test runtimes.
+ */
+export function isSandboxAdminDepositEnabled(): boolean {
+  const nodeEnv = (process.env['NODE_ENV'] ?? '').trim().toLowerCase();
+  const hepaidEnv = (process.env['HEPAID_ENV'] ?? '').trim().toLowerCase();
+  if (nodeEnv === 'production' || hepaidEnv === 'production') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Non-production admin-initiated sandbox test salary deposit (`sandbox_admin_deposit`).
+ *
+ * HePaid's Product API OpenAPI contract (`openapi/product.json`) has no official sandbox
+ * inbound pay-in simulator endpoint. This internal PaySplit sandbox tool:
+ * - Fails closed when NODE_ENV === 'production' OR HEPAID_ENV === 'production'.
+ * - Requires an authenticated `admin` or `super_admin` actor.
+ * - Targets ONLY an eligible KYC-approved customer with an active non-Live salary account.
+ * - Enforces positive safe integer minor units and unique idempotency reference (409 on duplicate).
+ * - Posts strictly server-side through `recordConfirmedSalaryCreditInTx` + double-entry ledger
+ *   using isolated Test-mode clearing (`providerName: 'sandbox_admin_deposit'`, `providerMode: 'Test'`).
+ * - Persists initiating admin, target customer, amount, and reference in `payment_webhook_events`.
+ * - Explicitly does NOT auto-trigger split allocation (deferred to Step 2).
+ */
+export async function recordAdminSandboxSalaryDeposit(
+  adminActor: { profileId: string; role: UserRole },
+  input: {
+    profileId: string;
+    amountMinor: number;
+    reference: string;
+    payerName?: string;
+    narration?: string;
+  },
+): Promise<AdminSandboxDepositResultDTO> {
+  if (!isSandboxAdminDepositEnabled()) {
+    throw new SalaryAccountServiceError(
+      'Sandbox admin test deposits are strictly disabled in production environments.',
+      403,
+      'SANDBOX_DEPOSIT_FORBIDDEN',
+      false,
+    );
+  }
+
+  if (adminActor.role !== 'admin' && adminActor.role !== 'super_admin') {
+    throw new SalaryAccountServiceError(
+      'Administrator privileges are required to record a sandbox test salary deposit.',
+      403,
+      'ADMIN_ACCESS_REQUIRED',
+      false,
+    );
+  }
+
+  const cleanRef = input.reference.trim();
+  if (cleanRef.length < 4 || cleanRef.length > 80) {
+    throw new SalaryAccountServiceError(
+      'A unique idempotency reference (4 to 80 characters) is required.',
+      400,
+      'INVALID_DEPOSIT_REFERENCE',
+      false,
+    );
+  }
+
+  if (
+    !Number.isSafeInteger(input.amountMinor) ||
+    input.amountMinor <= 0 ||
+    input.amountMinor > 50_000_000_000
+  ) {
+    throw new SalaryAccountServiceError(
+      'Deposit amount must be a positive integer in minor units (kobo).',
+      400,
+      'INVALID_DEPOSIT_AMOUNT',
+      false,
+    );
+  }
+
+  const canonicalTxRef = `SBOX-ADM-${cleanRef}`;
+  const providerEventId = `sandbox_admin_deposit:${canonicalTxRef}`;
+  const payerName =
+    input.payerName?.trim() || 'Sandbox Employer Payroll (Simulated)';
+  const baseNarration =
+    input.narration?.trim() || 'Sandbox test salary deposit';
+  const narration = baseNarration.toLowerCase().includes('simulated')
+    ? baseNarration
+    : `${baseNarration} [Simulated Pay-In — Not an actual HePaid payment]`;
+
+  return withSystemAuthDbContext(async (tx) => {
+    const [targetProfile] = await tx
+      .select({
+        id: profiles.id,
+        accountStatus: profiles.accountStatus,
+      })
+      .from(profiles)
+      .where(eq(profiles.id, input.profileId))
+      .limit(1);
+
+    if (!targetProfile) {
+      throw new SalaryAccountServiceError(
+        'Target customer profile not found.',
+        404,
+        'CUSTOMER_NOT_FOUND',
+        false,
+      );
+    }
+
+    const [kycRow] = await tx
+      .select({
+        overallStatus: kycVerifications.overallStatus,
+      })
+      .from(kycVerifications)
+      .where(eq(kycVerifications.profileId, input.profileId))
+      .limit(1);
+
+    if (!kycRow || kycRow.overallStatus !== 'APPROVED') {
+      throw new SalaryAccountServiceError(
+        'Target customer must have APPROVED KYC verification before receiving a sandbox salary deposit.',
+        403,
+        'KYC_APPROVAL_REQUIRED',
+        false,
+      );
+    }
+
+    const [account] = await tx
+      .select()
+      .from(salaryCollectionAccounts)
+      .where(eq(salaryCollectionAccounts.profileId, input.profileId))
+      .limit(1);
+
+    if (!account || account.status !== 'active') {
+      throw new SalaryAccountServiceError(
+        'Target customer must have an active provisioned salary collection account before recording a sandbox deposit.',
+        400,
+        'SALARY_ACCOUNT_NOT_ACTIVE',
+        false,
+      );
+    }
+
+    if (
+      account.providerMode &&
+      account.providerMode.trim().toLowerCase() === 'live'
+    ) {
+      throw new SalaryAccountServiceError(
+        'Sandbox test deposits cannot target a Live-mode salary collection account.',
+        403,
+        'LIVE_ACCOUNT_SIMULATION_FORBIDDEN',
+        false,
+      );
+    }
+
+    const now = new Date();
+    const auditSummary = redactSensitiveText(
+      `Simulated Pay-In (sandbox_admin_deposit) initiated by admin=${adminActor.profileId} for customer=${input.profileId} amountMinor=${input.amountMinor} ${account.currency} ref=${canonicalTxRef}. Not an actual HePaid payment.`,
+    );
+
+    const insertedAudit = await tx
+      .insert(paymentWebhookEvents)
+      .values({
+        providerName: SANDBOX_ADMIN_DEPOSIT_PROVIDER,
+        providerEventId,
+        eventType: 'sandbox_admin_deposit.credited',
+        providerMode: 'Test',
+        eventCreatedAt: now,
+        signatureTimestamp: Math.floor(now.getTime() / 1000),
+        signatureVerified: true,
+        processingStatus: 'processing',
+        profileId: input.profileId,
+        providerTransactionRef: canonicalTxRef,
+        sanitizedSummary: auditSummary,
+        receivedAt: now,
+      })
+      .onConflictDoNothing({ target: paymentWebhookEvents.providerEventId })
+      .returning({ id: paymentWebhookEvents.id });
+
+    if (insertedAudit.length === 0) {
+      throw new SalaryAccountServiceError(
+        `A sandbox test deposit with reference "${cleanRef}" has already been recorded. Use a new idempotency reference for another test credit.`,
+        409,
+        'DUPLICATE_DEPOSIT_REFERENCE',
+        false,
+      );
+    }
+
+    const auditRowId = insertedAudit[0].id;
+
+    const recording = await recordConfirmedSalaryCreditInTx(tx, account, {
+      sourceChannel: 'sandbox_admin_deposit',
+      providerName: SANDBOX_ADMIN_DEPOSIT_PROVIDER,
+      providerEventId,
+      providerTransactionId: canonicalTxRef,
+      providerTransactionRef: canonicalTxRef,
+      providerMode: 'Test',
+      providerProductId: 'SANDBOX_ADMIN_SIMULATOR',
+      grossAmountMinor: input.amountMinor,
+      providerFeeMinor: 0,
+      netAmountMinor: input.amountMinor,
+      feeBearer: 'Organization',
+      currency: account.currency,
+      payerName,
+      payerAccountMasked: 'SIM-****0000',
+      payerBankName: 'PaySplit Sandbox Simulator',
+      senderBankCode: null,
+      senderSessionId: `admin:${adminActor.profileId}`,
+      narration,
+      confirmedAt: now,
+    });
+
+    if (recording.outcome === 'duplicate') {
+      throw new SalaryAccountServiceError(
+        `A sandbox test deposit with reference "${cleanRef}" already exists.`,
+        409,
+        'DUPLICATE_DEPOSIT_REFERENCE',
+        false,
+      );
+    }
+
+    if (recording.outcome === 'rejected') {
+      throw new SalaryAccountServiceError(
+        recording.reason,
+        400,
+        'SANDBOX_DEPOSIT_REJECTED',
+        false,
+      );
+    }
+
+    await tx
+      .update(paymentWebhookEvents)
+      .set({
+        processingStatus: 'processed',
+        processedAt: now,
+      })
+      .where(eq(paymentWebhookEvents.id, auditRowId));
+
+    return {
+      inflowId: recording.inflowId,
+      profileId: input.profileId,
+      salaryAccountId: account.id,
+      providerName: SANDBOX_ADMIN_DEPOSIT_PROVIDER,
+      providerMode: 'Test',
+      providerTransactionRef: canonicalTxRef,
+      amountMinor: input.amountMinor,
+      currency: account.currency,
+      narration,
+      payerName,
+      simulatedLabel: SANDBOX_ADMIN_DEPOSIT_SIMULATED_LABEL,
+      confirmedAt: now.toISOString(),
+      splitAutoExecuted: false,
+    };
+  });
+}
+

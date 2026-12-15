@@ -8,6 +8,7 @@ import type {
   SalaryAccountStatus,
   SalaryInflowStatus,
 } from '../../../shared/types/domain.ts';
+import { validateProviderFeeBreakdown } from '../payment-recording.service.ts';
 import {
   SalaryProviderError,
   type NormalizedPaymentWebhookEvent,
@@ -1380,40 +1381,32 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
 
     const txAmountMinor = parseIntegerMinor(txObj['amount']);
     const txAmountPaidMinor = parseIntegerMinor(txObj['amountPaid']);
-    const providerFeeMinor = parseIntegerMinor(txObj['fee']) ?? 0;
-    const feeBearer = normalizeFeeBearer(txObj['feeBearer']) ?? 'Organization';
+    const parsedFeeMinor = parseIntegerMinor(txObj['fee']) ?? 0;
+    const rawFeeBearer =
+      typeof txObj['feeBearer'] === 'string' && txObj['feeBearer'].trim()
+        ? txObj['feeBearer'].trim()
+        : null;
+    const normalizedFeeBearer = normalizeFeeBearer(txObj['feeBearer']);
 
-    if (txAmountMinor === null || txAmountMinor <= 0 || providerFeeMinor < 0) {
+    const feeValidation = validateProviderFeeBreakdown({
+      amountMinor: txAmountMinor,
+      amountPaidMinor: txAmountPaidMinor,
+      feeMinor: parsedFeeMinor,
+      feeBearer: normalizedFeeBearer,
+      rawFeeBearer,
+    });
+
+    if (!feeValidation.ok) {
       throw new SalaryProviderError(
-        'virtual_account.credited webhook has invalid integer minor-unit amount or fee.',
+        `virtual_account.credited webhook failed fee-bearer validation: ${feeValidation.reason}`,
         'INVALID_WEBHOOK_PAYLOAD',
         400,
         false,
       );
     }
 
-    // Fee-bearer accounting (never double-subtract):
-    // - Organization bears fee: gross = amount, net = amount - fee
-    // - Customer bears fee: gross = amountPaid (or amount), net = amount
-    const grossAmountMinor =
-      feeBearer === 'Customer' &&
-      txAmountPaidMinor !== null &&
-      txAmountPaidMinor > 0
-        ? txAmountPaidMinor
-        : txAmountMinor;
-    const netAmountMinor =
-      feeBearer === 'Organization'
-        ? txAmountMinor - providerFeeMinor
-        : txAmountMinor;
-
-    if (!Number.isSafeInteger(netAmountMinor) || netAmountMinor <= 0) {
-      throw new SalaryProviderError(
-        'Net credited amount after HePaid provider fee must be positive.',
-        'INVALID_WEBHOOK_PAYLOAD',
-        400,
-        false,
-      );
-    }
+    const { grossAmountMinor, providerFeeMinor, netAmountMinor, feeBearer } =
+      feeValidation.value;
 
     const currency =
       (typeof txObj['currency'] === 'string' && txObj['currency'].trim()) ||

@@ -4,10 +4,10 @@ import {
   ArrowUpRight,
   Building2,
   CheckCircle2,
+  ChevronRight,
   Clock,
   RefreshCw,
   ShieldCheck,
-  X,
   XCircle,
 } from 'lucide-react';
 import { adminPayoutsApi, ApiRequestError } from '../../lib/api-client.ts';
@@ -26,7 +26,10 @@ import {
 import {
   AlertBanner,
   Button,
+  IceCard,
   Input,
+  ModalWaveHeader,
+  Select,
   Skeleton,
   Surface,
 } from '../ui/primitives.tsx';
@@ -41,35 +44,44 @@ function formatStatusLabel(status: string): string {
 function getPayoutStatusTone(status: BeneficiaryPayoutStatus): string {
   switch (status) {
     case 'succeeded':
-      return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/70';
     case 'initiated':
     case 'pending':
     case 'processing':
-      return 'bg-amber-50 text-amber-800 border-amber-200';
+      return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/55 dark:text-amber-200 dark:border-amber-800/70';
     case 'failed':
     case 'rejected':
-      return 'bg-red-50 text-red-700 border-red-200';
+      return 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/55 dark:text-red-300 dark:border-red-800/70';
     case 'reversed':
-      return 'bg-purple-50 text-purple-700 border-purple-200';
+      return 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/55 dark:text-purple-300 dark:border-purple-800/70';
     default:
-      return 'bg-slate-100 text-slate-700 border-slate-200';
+      return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
   }
 }
 
 function getReservationStatusTone(status: string): string {
   switch (status) {
     case 'paid':
-      return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/70';
     case 'payout_initiated':
-      return 'bg-amber-50 text-amber-800 border-amber-200';
+      return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/55 dark:text-amber-200 dark:border-amber-800/70';
     case 'reserved_pending_payout':
-      return 'bg-blue-50 text-blue-700 border-blue-200';
+      return 'bg-[#EDF6FF] text-[#0F84D4] border-[#CBE4FF] dark:bg-[#132944] dark:text-[#7DD3FC] dark:border-[#1E446E]';
     default:
-      return 'bg-slate-100 text-slate-700 border-slate-200';
+      return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
   }
 }
 
-export function AdminPayoutsPanel() {
+/**
+ * Batch 3C External Beneficiary Payouts Console visually aligned with Figma Admin Portal.
+ * Preserves 100% of sandbox-only guards, HePaid bank verification, explicit verified-name
+ * confirmation, idempotency, reconciliation, and double-entry ledger settlement safeguards.
+ */
+export function AdminPayoutsPanel({
+  onNavigateOverview,
+}: {
+  onNavigateOverview?: () => void;
+}) {
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<{
@@ -283,19 +295,37 @@ export function AdminPayoutsPanel() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
+      {/* Breadcrumb + Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
+          {onNavigateOverview && (
+            <nav
+              aria-label="Breadcrumb"
+              className="mb-1.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+            >
+              <button
+                type="button"
+                onClick={onNavigateOverview}
+                className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Overview
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                Beneficiary Payouts
+              </span>
+            </nav>
+          )}
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
               External Beneficiary Payouts
             </h1>
-            <span className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700">
+            <span className="inline-flex items-center gap-1 rounded-full border border-[#CBE4FF] dark:border-[#1E446E] bg-[#EDF6FF] dark:bg-[#132944] px-2.5 py-0.5 text-xs font-semibold text-[#0F84D4] dark:text-[#7DD3FC]">
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
               HePaid Sandbox Only
             </span>
           </div>
-          <p className="mt-1 text-sm text-slate-600">
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
             Verify beneficiary bank details, manually initiate sandbox payouts
             for reserved split allocations, and reconcile transfer settlement in
             the double-entry ledger.
@@ -350,16 +380,17 @@ export function AdminPayoutsPanel() {
       <Surface className="p-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0B1E3D] text-white">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0B1E3D] dark:bg-[#132944] text-white dark:text-[#55BCFB]">
               <Building2 className="h-5 w-5" aria-hidden="true" />
             </div>
             <div>
-              <p className="text-sm font-bold text-slate-900">
-                HePaid Payout Provider ({overview?.provider.environment ?? 'sandbox'})
+              <p className="text-sm font-bold text-slate-900 dark:text-white">
+                HePaid Payout Provider (
+                {overview?.provider.environment ?? 'sandbox'})
               </p>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Manual administrator-initiated transfers only · Sandbox-only guard
-                enforced ·{' '}
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Manual administrator-initiated transfers only · Sandbox-only
+                guard enforced ·{' '}
                 {overview?.provider.webhookConfigured
                   ? 'Webhook signature verification active'
                   : 'Webhook secret not yet configured (manual reconciliation active)'}
@@ -367,15 +398,15 @@ export function AdminPayoutsPanel() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-6 border-t lg:border-t-0 pt-3 lg:pt-0 border-slate-100">
+          <div className="flex flex-wrap items-center gap-6 border-t lg:border-t-0 pt-3 lg:pt-0 border-slate-100 dark:border-[#1E304A]">
             <div>
-              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
                 HePaid Sandbox Available
               </p>
               {loading ? (
                 <Skeleton className="mt-1 h-6 w-28" />
               ) : (
-                <p className="mt-0.5 font-mono text-lg font-bold text-slate-900 tabular-nums">
+                <p className="mt-0.5 font-mono text-lg font-bold text-slate-900 dark:text-white tabular-nums">
                   {overview?.provider.availableBalanceMinor !== null &&
                   overview?.provider.availableBalanceMinor !== undefined
                     ? formatNgnFromMinor(overview.provider.availableBalanceMinor)
@@ -384,13 +415,13 @@ export function AdminPayoutsPanel() {
               )}
             </div>
             <div>
-              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
                 In Transit
               </p>
               {loading ? (
                 <Skeleton className="mt-1 h-6 w-20" />
               ) : (
-                <p className="mt-0.5 font-mono text-lg font-bold text-slate-700 tabular-nums">
+                <p className="mt-0.5 font-mono text-lg font-bold text-slate-700 dark:text-slate-200 tabular-nums">
                   {overview?.provider.inTransitBalanceMinor !== null &&
                   overview?.provider.inTransitBalanceMinor !== undefined
                     ? formatNgnFromMinor(overview.provider.inTransitBalanceMinor)
@@ -402,7 +433,7 @@ export function AdminPayoutsPanel() {
         </div>
       </Surface>
 
-      {/* 4 Summary KPIs */}
+      {/* 4 Figma IceCard Summary KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
           {
@@ -416,14 +447,18 @@ export function AdminPayoutsPanel() {
           },
           {
             label: 'In-Flight Payouts',
-            value: overview ? String(overview.summary.inFlightPayoutsCount) : '0',
+            value: overview
+              ? String(overview.summary.inFlightPayoutsCount)
+              : '0',
             sub: overview
               ? formatNgnFromMinor(overview.summary.inFlightPayoutsMinor)
               : '₦0.00',
           },
           {
             label: 'Settled Payouts',
-            value: overview ? String(overview.summary.settledPayoutsCount) : '0',
+            value: overview
+              ? String(overview.summary.settledPayoutsCount)
+              : '0',
             sub: overview
               ? formatNgnFromMinor(overview.summary.settledPayoutsMinor)
               : '₦0.00',
@@ -436,37 +471,39 @@ export function AdminPayoutsPanel() {
             sub: 'Reserve preserved on failure',
           },
         ].map((kpi) => (
-          <Surface key={kpi.label} className="p-5">
-            <p className="text-xs font-medium text-slate-500">{kpi.label}</p>
+          <IceCard key={kpi.label}>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              {kpi.label}
+            </p>
             {loading ? (
               <Skeleton className="mt-2 h-8 w-24" />
             ) : (
               <>
-                <p className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                <p className="mt-2 font-mono text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
                   {kpi.value}
                 </p>
-                <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
+                <p className="mt-1 font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
                   {kpi.sub}
                 </p>
               </>
             )}
-          </Surface>
+          </IceCard>
         ))}
       </div>
 
       {/* Table 1: Beneficiary Reservations Queue */}
       <Surface className="overflow-hidden">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-b border-slate-200">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-b border-slate-200 dark:border-[#22344D]">
           <div>
-            <h2 className="font-display text-base font-bold text-slate-900">
+            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
               Beneficiary Reservations Queue
             </h2>
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Only completed split allocations with sufficient confirmed
               beneficiary reserve balance can be verified and paid out.
             </p>
           </div>
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+          <div className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1">
             {(
               [
                 { id: 'all', label: 'All' },
@@ -479,10 +516,10 @@ export function AdminPayoutsPanel() {
                 key={tab.id}
                 type="button"
                 onClick={() => setReservationFilter(tab.id)}
-                className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                   reservationFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 {tab.label}
@@ -494,7 +531,7 @@ export function AdminPayoutsPanel() {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+              <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/80 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                 <th className="py-3 px-6">Customer &amp; Rule</th>
                 <th className="py-3 px-4">Beneficiary</th>
                 <th className="py-3 px-4 text-right">Reserved Amount</th>
@@ -503,7 +540,7 @@ export function AdminPayoutsPanel() {
                 <th className="py-3 px-6 text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
               {loading ? (
                 Array.from({ length: 3 }).map((_, idx) => (
                   <tr key={idx}>
@@ -516,7 +553,7 @@ export function AdminPayoutsPanel() {
                 <tr>
                   <td
                     colSpan={6}
-                    className="py-10 px-6 text-center text-slate-500"
+                    className="py-10 px-6 text-center text-slate-500 dark:text-slate-400"
                   >
                     No beneficiary reservations match the selected filter yet.
                     Once a customer executes a salary split with an active
@@ -525,39 +562,42 @@ export function AdminPayoutsPanel() {
                 </tr>
               ) : (
                 filteredReservations.map((res) => (
-                  <tr key={res.reservationId} className="hover:bg-blue-50/30">
+                  <tr
+                    key={res.reservationId}
+                    className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                  >
                     <td className="py-3.5 px-6">
-                      <p className="font-semibold text-slate-900">
+                      <p className="font-semibold text-slate-900 dark:text-white">
                         {res.customerName}
                       </p>
-                      <p className="text-[11px] text-slate-500">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
                         {res.ruleName} · {res.customerEmail}
                       </p>
                     </td>
                     <td className="py-3.5 px-4">
-                      <p className="font-medium text-slate-900">
+                      <p className="font-medium text-slate-900 dark:text-white">
                         {res.beneficiaryName}
                       </p>
-                      <p className="text-[11px] text-slate-500 font-mono">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
                         {res.bankName}
                         {res.bankCode ? ` (${res.bankCode})` : ''} ·{' '}
                         {res.accountNumberMasked}
                       </p>
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
+                    <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
                       {formatNgnFromMinor(res.amountMinor)}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono text-slate-700 tabular-nums">
+                    <td className="py-3.5 px-4 text-right font-mono text-slate-700 dark:text-slate-200 tabular-nums">
                       {formatNgnFromMinor(res.availableReserveMinor)}
                     </td>
                     <td className="py-3.5 px-4">
                       <span
-                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${getReservationStatusTone(res.status)}`}
+                        className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${getReservationStatusTone(res.status)}`}
                       >
                         {formatStatusLabel(res.status)}
                       </span>
                       {res.ineligibilityReason && !res.eligibleForPayout && (
-                        <p className="mt-1 text-[11px] text-slate-500 max-w-[220px]">
+                        <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 max-w-[220px]">
                           {res.ineligibilityReason}
                         </p>
                       )}
@@ -597,7 +637,7 @@ export function AdminPayoutsPanel() {
                           <span>Reconcile</span>
                         </Button>
                       ) : (
-                        <span className="text-[11px] font-medium text-slate-400">
+                        <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
                           {res.status === 'paid' ? 'Settled' : 'Unavailable'}
                         </span>
                       )}
@@ -612,17 +652,17 @@ export function AdminPayoutsPanel() {
 
       {/* Table 2: External Payout Audit Log */}
       <Surface className="overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-[#22344D] flex items-center justify-between gap-3">
           <div>
-            <h2 className="font-display text-base font-bold text-slate-900">
+            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
               External Payout Attempts &amp; Audit Trail
             </h2>
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Every HePaid sandbox transfer reference, reconciliation timestamp,
               ledger settlement link, and failure diagnostic.
             </p>
           </div>
-          <span className="text-xs font-mono text-slate-500">
+          <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
             {overview?.payouts.length ?? 0} records
           </span>
         </div>
@@ -630,7 +670,7 @@ export function AdminPayoutsPanel() {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+              <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/80 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                 <th className="py-3 px-6">References</th>
                 <th className="py-3 px-4">Verified Beneficiary</th>
                 <th className="py-3 px-4 text-right">Amount</th>
@@ -639,7 +679,7 @@ export function AdminPayoutsPanel() {
                 <th className="py-3 px-6 text-right">Reconcile</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
               {loading ? (
                 Array.from({ length: 3 }).map((_, idx) => (
                   <tr key={idx}>
@@ -652,7 +692,7 @@ export function AdminPayoutsPanel() {
                 <tr>
                   <td
                     colSpan={6}
-                    className="py-10 px-6 text-center text-slate-500"
+                    className="py-10 px-6 text-center text-slate-500 dark:text-slate-400"
                   >
                     No external payout attempts recorded yet.
                   </td>
@@ -664,45 +704,48 @@ export function AdminPayoutsPanel() {
                     payout.status === 'pending' ||
                     payout.status === 'processing';
                   return (
-                    <tr key={payout.id} className="hover:bg-slate-50/70">
+                    <tr
+                      key={payout.id}
+                      className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                    >
                       <td className="py-3.5 px-6">
-                        <p className="font-mono font-semibold text-slate-900">
+                        <p className="font-mono font-semibold text-slate-900 dark:text-white">
                           {payout.operationReference}
                         </p>
-                        <p className="text-[11px] font-mono text-slate-500">
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                           {payout.providerTransferId
                             ? `HePaid ID: ${payout.providerTransferId}`
                             : 'Awaiting provider transfer ID'}
                         </p>
                         {payout.settlementJournalGroupId && (
-                          <p className="text-[11px] font-mono text-emerald-700">
+                          <p className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
                             Ledger: {payout.settlementJournalGroupId.slice(0, 8)}
                           </p>
                         )}
                       </td>
                       <td className="py-3.5 px-4">
-                        <p className="font-medium text-slate-900">
+                        <p className="font-medium text-slate-900 dark:text-white">
                           {payout.verifiedAccountName}
                         </p>
-                        <p className="text-[11px] font-mono text-slate-500">
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                           {payout.verifiedBankName} ({payout.verifiedBankCode}) ·{' '}
                           {payout.verifiedAccountNumberMasked}
                         </p>
-                        <p className="text-[11px] text-slate-500">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
                           Customer: {payout.customerName}
                         </p>
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
+                      <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
                         {formatNgnFromMinor(payout.amountMinor)}
                         {payout.providerFeeMinor > 0 && (
-                          <p className="text-[11px] font-normal text-slate-500">
+                          <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
                             Fee: {formatNgnFromMinor(payout.providerFeeMinor)}
                           </p>
                         )}
                       </td>
                       <td className="py-3.5 px-4">
                         <span
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${getPayoutStatusTone(payout.status)}`}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${getPayoutStatusTone(payout.status)}`}
                         >
                           {payout.status === 'succeeded' ? (
                             <CheckCircle2
@@ -717,18 +760,18 @@ export function AdminPayoutsPanel() {
                           {formatStatusLabel(payout.status)}
                         </span>
                         {payout.failureReason && (
-                          <p className="mt-1 text-[11px] text-red-700 max-w-[240px]">
+                          <p className="mt-1 text-[11px] text-red-700 dark:text-red-300 max-w-[240px]">
                             {payout.failureReason}
                           </p>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 text-[11px] text-slate-600 whitespace-nowrap">
+                      <td className="py-3.5 px-4 text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         <p>By {payout.initiatedByName}</p>
-                        <p className="font-mono text-slate-500">
+                        <p className="font-mono text-slate-500 dark:text-slate-400">
                           Init: {formatDateTime(payout.initiatedAt)}
                         </p>
                         {payout.lastReconciledAt && (
-                          <p className="font-mono text-slate-500">
+                          <p className="font-mono text-slate-500 dark:text-slate-400">
                             Sync: {formatDateTime(payout.lastReconciledAt)}
                           </p>
                         )}
@@ -749,7 +792,7 @@ export function AdminPayoutsPanel() {
                             <span>Reconcile Status</span>
                           </Button>
                         ) : (
-                          <span className="text-[11px] text-slate-400">
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
                             Final
                           </span>
                         )}
@@ -763,256 +806,253 @@ export function AdminPayoutsPanel() {
         </div>
       </Surface>
 
-      {/* Two-Step Beneficiary Verification & Confirmation Modal */}
+      {/* Two-Step Beneficiary Verification & Confirmation Modal (ModalWaveHeader) */}
       {activeReservation && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 p-4 backdrop-blur-[3px]"
           onClick={closePayoutModal}
         >
           <div
-            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl max-h-[92vh] overflow-y-auto space-y-5"
+            className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl max-h-[92vh] flex flex-col"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
             aria-label="Verify Beneficiary and Initiate Sandbox Payout"
           >
-            <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
-              <div>
-                <span className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700">
-                  HePaid Sandbox Transfer
-                </span>
-                <h2 className="mt-2 font-display text-lg font-bold text-slate-900">
-                  Verify Beneficiary &amp; Confirm Payout
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Account details must be resolved via HePaid before payout
-                  initiation.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={closePayoutModal}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
-                aria-label="Close payout modal"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+            <ModalWaveHeader
+              title="Verify Beneficiary & Confirm Payout"
+              subtitle="HePaid Sandbox Transfer · Resolve account name before initiating payout."
+              onClose={closePayoutModal}
+            />
 
-            {/* Reservation Summary */}
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs">
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Customer</span>
-                <span className="font-semibold text-slate-900">
-                  {activeReservation.customerName}
-                </span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Saved Beneficiary</span>
-                <span className="font-semibold text-slate-900">
-                  {activeReservation.beneficiaryName}
-                </span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Bank &amp; Masked Account</span>
-                <span className="font-mono text-slate-800">
-                  {activeReservation.bankName} ·{' '}
-                  {activeReservation.accountNumberMasked}
-                </span>
-              </div>
-              <div className="flex justify-between gap-2 pt-2 border-t border-slate-200">
-                <span className="text-slate-600 font-semibold">
-                  Exact Payout Amount
-                </span>
-                <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
-                  {formatNgnFromMinor(activeReservation.amountMinor)}
-                </span>
-              </div>
-            </div>
-
-            {/* Step 1: HePaid Bank Verification */}
-            <div className="space-y-3">
-              <p className="text-xs font-bold uppercase tracking-wide text-slate-700">
-                Step 1 · Resolve Bank Account via HePaid
-              </p>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="payout-bank-select"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  HePaid Bank Code (NGN)
-                </label>
-                {banks.length > 0 ? (
-                  <select
-                    id="payout-bank-select"
-                    value={selectedBankCode}
-                    onChange={(e) => {
-                      setSelectedBankCode(e.target.value);
-                      setVerification(null);
-                      setConfirmChecked(false);
-                    }}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                  >
-                    <option value="">
-                      Use saved bank ({activeReservation.bankName}
-                      {activeReservation.bankCode
-                        ? ` - ${activeReservation.bankCode}`
-                        : ''}
-                      )
-                    </option>
-                    {banks.map((bank) => (
-                      <option key={bank.code} value={bank.code}>
-                        {bank.name} ({bank.code})
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <Input
-                    id="payout-bank-select"
-                    value={selectedBankCode}
-                    onChange={(e) => {
-                      setSelectedBankCode(e.target.value);
-                      setVerification(null);
-                      setConfirmChecked(false);
-                    }}
-                    placeholder={
-                      banksLoading
-                        ? 'Loading HePaid Nigerian bank list...'
-                        : 'e.g. 058 (GTBank), 044 (Access Bank)'
-                    }
-                  />
-                )}
-              </div>
-
-              <Button
-                variant="outline"
-                className="w-full"
-                isLoading={verifying}
-                loadingLabel="Resolving account with HePaid..."
-                onClick={() => void handleVerifyBeneficiary()}
-              >
-                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                <span>Verify Beneficiary Bank Account</span>
-              </Button>
-            </div>
-
-            {verificationError && (
-              <AlertBanner tone="error" title="Verification / Payout Notice">
-                {verificationError}
-              </AlertBanner>
-            )}
-
-            {/* Step 2: Explicit Verified Name Confirmation */}
-            {verification && (
-              <div className="space-y-4 border-t border-slate-200 pt-4">
-                <p className="text-xs font-bold uppercase tracking-wide text-slate-700">
-                  Step 2 · Confirm Verified Beneficiary &amp; Initiate Transfer
-                </p>
-
-                <div
-                  className={`rounded-xl border p-4 space-y-2 text-xs ${
-                    verification.exactNameMatch
-                      ? 'border-emerald-200 bg-emerald-50/70'
-                      : 'border-amber-200 bg-amber-50/80'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 font-semibold text-slate-900">
-                    {verification.exactNameMatch ? (
-                      <CheckCircle2
-                        className="h-4 w-4 text-emerald-600 shrink-0"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <AlertTriangle
-                        className="h-4 w-4 text-amber-600 shrink-0"
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span>
-                      {verification.exactNameMatch
-                        ? 'Verified account name matches saved beneficiary'
-                        : 'Verified name differs slightly from saved name — review carefully'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-slate-600">HePaid Verified Name</span>
-                    <span className="font-bold text-slate-900">
-                      {verification.verifiedAccountName}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-slate-600">Bank</span>
-                    <span className="font-mono text-slate-800">
-                      {verification.bankName} ({verification.bankCode})
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-slate-600">Account Number</span>
-                    <span className="font-mono text-slate-800">
-                      {verification.accountNumberMasked}
-                    </span>
-                  </div>
+            <div className="p-6 overflow-y-auto space-y-5">
+              {/* Reservation Summary */}
+              <div className="paysplit-ice-card rounded-2xl p-4 space-y-2 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Customer
+                  </span>
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    {activeReservation.customerName}
+                  </span>
                 </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Saved Beneficiary
+                  </span>
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    {activeReservation.beneficiaryName}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Bank &amp; Masked Account
+                  </span>
+                  <span className="font-mono text-slate-800 dark:text-slate-200">
+                    {activeReservation.bankName} ·{' '}
+                    {activeReservation.accountNumberMasked}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2 pt-2 border-t border-[#CBE4FF] dark:border-[#22344D]">
+                  <span className="text-slate-700 dark:text-slate-200 font-semibold">
+                    Exact Payout Amount
+                  </span>
+                  <span className="font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                    {formatNgnFromMinor(activeReservation.amountMinor)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Step 1: HePaid Bank Verification */}
+              <div className="space-y-3">
+                <p className="text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-200">
+                  Step 1 · Resolve Bank Account via HePaid
+                </p>
 
                 <div className="space-y-1.5">
                   <label
-                    htmlFor="payout-narration"
-                    className="block text-xs font-medium text-slate-700"
+                    htmlFor="payout-bank-select"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-200"
                   >
-                    Transfer Narration (max 100 chars)
+                    HePaid Bank Code (NGN)
                   </label>
-                  <Input
-                    id="payout-narration"
-                    maxLength={100}
-                    value={narration}
-                    onChange={(e) => setNarration(e.target.value)}
-                  />
+                  {banks.length > 0 ? (
+                    <Select
+                      id="payout-bank-select"
+                      value={selectedBankCode}
+                      onChange={(e) => {
+                        setSelectedBankCode(e.target.value);
+                        setVerification(null);
+                        setConfirmChecked(false);
+                      }}
+                    >
+                      <option value="">
+                        Use saved bank ({activeReservation.bankName}
+                        {activeReservation.bankCode
+                          ? ` - ${activeReservation.bankCode}`
+                          : ''}
+                        )
+                      </option>
+                      {banks.map((bank) => (
+                        <option key={bank.code} value={bank.code}>
+                          {bank.name} ({bank.code})
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <Input
+                      id="payout-bank-select"
+                      value={selectedBankCode}
+                      onChange={(e) => {
+                        setSelectedBankCode(e.target.value);
+                        setVerification(null);
+                        setConfirmChecked(false);
+                      }}
+                      placeholder={
+                        banksLoading
+                          ? 'Loading HePaid Nigerian bank list...'
+                          : 'e.g. 058 (GTBank), 044 (Access Bank)'
+                      }
+                    />
+                  )}
                 </div>
 
-                <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={confirmChecked}
-                    onChange={(e) => setConfirmChecked(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-                  />
-                  <span>
-                    I confirm the verified beneficiary name{' '}
-                    <strong className="text-slate-900">
-                      {verification.verifiedAccountName}
-                    </strong>{' '}
-                    and authorize initiating a{' '}
-                    <strong className="font-mono text-slate-900">
-                      {formatNgnFromMinor(verification.amountMinor)}
-                    </strong>{' '}
-                    HePaid <strong>Sandbox</strong> transfer from this reserved
-                    allocation.
-                  </span>
-                </label>
-
-                <div className="flex items-center justify-end gap-2.5 pt-1">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={closePayoutModal}
-                    disabled={initiating}
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={!confirmChecked}
-                    isLoading={initiating}
-                    loadingLabel="Initiating sandbox transfer..."
-                    onClick={() => void handleInitiatePayout()}
-                  >
-                    <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
-                    <span>Confirm &amp; Initiate Sandbox Payout</span>
-                  </Button>
-                </div>
+                <Button
+                  variant="outline"
+                  className="w-full"
+                  isLoading={verifying}
+                  loadingLabel="Resolving account with HePaid..."
+                  onClick={() => void handleVerifyBeneficiary()}
+                >
+                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                  <span>Verify Beneficiary Bank Account</span>
+                </Button>
               </div>
-            )}
+
+              {verificationError && (
+                <AlertBanner tone="error" title="Verification / Payout Notice">
+                  {verificationError}
+                </AlertBanner>
+              )}
+
+              {/* Step 2: Explicit Verified Name Confirmation */}
+              {verification && (
+                <div className="space-y-4 border-t border-slate-200 dark:border-[#22344D] pt-4">
+                  <p className="text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-200">
+                    Step 2 · Confirm Verified Beneficiary &amp; Initiate
+                    Transfer
+                  </p>
+
+                  <div
+                    className={`rounded-xl border p-4 space-y-2 text-xs ${
+                      verification.exactNameMatch
+                        ? 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/40'
+                        : 'border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/45'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white">
+                      {verification.exactNameMatch ? (
+                        <CheckCircle2
+                          className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <AlertTriangle
+                          className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>
+                        {verification.exactNameMatch
+                          ? 'Verified account name matches saved beneficiary'
+                          : 'Verified name differs slightly from saved name — review carefully'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        HePaid Verified Name
+                      </span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {verification.verifiedAccountName}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        Bank
+                      </span>
+                      <span className="font-mono text-slate-800 dark:text-slate-200">
+                        {verification.bankName} ({verification.bankCode})
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        Account Number
+                      </span>
+                      <span className="font-mono text-slate-800 dark:text-slate-200">
+                        {verification.accountNumberMasked}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="payout-narration"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-200"
+                    >
+                      Transfer Narration (max 100 chars)
+                    </label>
+                    <Input
+                      id="payout-narration"
+                      maxLength={100}
+                      value={narration}
+                      onChange={(e) => setNarration(e.target.value)}
+                    />
+                  </div>
+
+                  <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-[#263B59] bg-slate-50 dark:bg-[#0B1424] p-3 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmChecked}
+                      onChange={(e) => setConfirmChecked(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-[#37537A] dark:bg-[#0B1424] text-[#2DA9F8] focus:ring-[#2DA9F8]"
+                    />
+                    <span>
+                      I confirm the verified beneficiary name{' '}
+                      <strong className="text-slate-900 dark:text-white">
+                        {verification.verifiedAccountName}
+                      </strong>{' '}
+                      and authorize initiating a{' '}
+                      <strong className="font-mono text-slate-900 dark:text-white">
+                        {formatNgnFromMinor(verification.amountMinor)}
+                      </strong>{' '}
+                      HePaid <strong>Sandbox</strong> transfer from this
+                      reserved allocation.
+                    </span>
+                  </label>
+
+                  <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-[#1E304A]">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={closePayoutModal}
+                      disabled={initiating}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={!confirmChecked}
+                      isLoading={initiating}
+                      loadingLabel="Initiating sandbox transfer..."
+                      onClick={() => void handleInitiatePayout()}
+                    >
+                      <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                      <span>Confirm &amp; Initiate Sandbox Payout</span>
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

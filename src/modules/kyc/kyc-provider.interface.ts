@@ -1,4 +1,6 @@
 import type {
+  BytidDocumentSandboxOutcome,
+  KycPassportMode,
   NigerianIdentityType,
   VerificationStatus,
 } from '../../shared/types/domain.ts';
@@ -43,6 +45,8 @@ export interface ProviderConfigurationStatus {
   faceMatchSupported: boolean;
   livenessMode: 'passive_image_pad' | 'active_challenge' | 'hosted_active_liveness';
   supportsSandboxSimulation?: boolean;
+  supportsPassportRegistry?: boolean;
+  supportsPassportDocumentSandbox?: boolean;
 }
 
 export interface StartIdentityVerificationInput {
@@ -60,7 +64,10 @@ export interface StartIdentityVerificationResult {
 export interface VerifyIdentityInput {
   profileId: string;
   identityType: NigerianIdentityType;
-  identityNumber: string;
+  identityNumber?: string;
+  passportMode?: KycPassportMode;
+  documentImageBase64?: string;
+  sandboxOutcome?: BytidDocumentSandboxOutcome;
   expectedFirstName: string;
   expectedLastName: string;
   dateOfBirth?: string | null;
@@ -78,6 +85,8 @@ export interface IdentityVerificationResult {
   challengeExpiresAt?: Date | null;
   failureCode?: string | null;
   rejectionReason?: string | null;
+  registryVerified?: boolean;
+  verificationMethod?: 'registry_lookup' | 'document_inspection';
   summary: string;
 }
 
@@ -144,7 +153,10 @@ export interface LivenessVerificationResult {
 export interface VerifyFaceMatchInput {
   profileId: string;
   identityType: NigerianIdentityType;
-  identityNumber: string;
+  identityNumber?: string;
+  passportMode?: KycPassportMode;
+  documentImageBase64?: string;
+  sandboxOutcome?: BytidDocumentSandboxOutcome;
   expectedFirstName: string;
   expectedLastName: string;
   dateOfBirth?: string | null;
@@ -161,6 +173,8 @@ export interface FaceMatchVerificationResult {
   confidenceValue?: number | null;
   failureCode?: string | null;
   rejectionReason?: string | null;
+  registryVerified?: boolean;
+  verificationMethod?: 'registry_lookup' | 'document_inspection';
   summary: string;
 }
 

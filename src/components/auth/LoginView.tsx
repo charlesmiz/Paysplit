@@ -12,12 +12,21 @@ import {
   Label,
 } from '../ui/primitives.tsx';
 
+export function isSafeInternalRedirect(
+  target: string | null | undefined,
+): target is string {
+  if (!target) return false;
+  return /^\/(?!\/)/.test(target) && !target.startsWith('/admin');
+}
+
 export function LoginView({
   onNavigate,
   notice,
+  redirectTo,
 }: {
   onNavigate: (path: string) => void;
   notice?: string | null;
+  redirectTo?: string | null;
 }) {
   const { setAuthContext, signInWithGoogleAccount } = useAuth();
   const [email, setEmail] = React.useState('');
@@ -32,10 +41,18 @@ export function LoginView({
   const [googleLoading, setGoogleLoading] = React.useState(false);
 
   const routeAfterAuth = (ctx: {
-    onboarding: { emailVerified: boolean; profileBasicsCompleted: boolean; profileBasicsSkipped: boolean };
+    onboarding: {
+      emailVerified: boolean;
+      profileBasicsCompleted: boolean;
+      profileBasicsSkipped: boolean;
+    };
   }) => {
     if (!ctx.onboarding.emailVerified) {
       onNavigate('/verify-email');
+      return;
+    }
+    if (isSafeInternalRedirect(redirectTo)) {
+      onNavigate(redirectTo);
       return;
     }
     if (
@@ -98,18 +115,18 @@ export function LoginView({
 
   return (
     <AuthShell
-      title="Sign in to PaySplit"
-      subtitle="Access your salary allocation workspace and onboarding status."
+      title="Welcome back!"
+      subtitle="Sign in to your PaySplit salary allocation workspace."
       onNavigate={onNavigate}
       footer={
-        <p className="text-slate-600">
-          New to PaySplit?{' '}
+        <p className="text-slate-600 dark:text-slate-300">
+          Don&apos;t have an account?{' '}
           <button
             type="button"
             onClick={() => onNavigate('/register')}
-            className="font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+            className="font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
           >
-            Create an account
+            Sign up
           </button>
         </p>
       }
@@ -123,7 +140,7 @@ export function LoginView({
         )}
 
         <div>
-          <Label htmlFor="login-email">Email address</Label>
+          <Label htmlFor="login-email">Email Address</Label>
           <Input
             id="login-email"
             name="email"
@@ -145,7 +162,7 @@ export function LoginView({
             <button
               type="button"
               onClick={() => onNavigate('/forgot-password')}
-              className="text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+              className="text-xs font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
             >
               Forgot password?
             </button>
@@ -167,7 +184,7 @@ export function LoginView({
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
             >
               {showPassword ? (
                 <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -185,15 +202,17 @@ export function LoginView({
           isLoading={submitting}
           loadingLabel="Signing in..."
         >
-          Sign in
+          Confirm
         </Button>
 
-        <div className="relative py-2">
+        <div className="relative py-1">
           <div className="absolute inset-0 flex items-center">
-            <span className="w-full border-t border-slate-200" />
+            <span className="w-full border-t border-slate-200 dark:border-[#22344D]" />
           </div>
           <div className="relative flex justify-center text-xs">
-            <span className="bg-white px-3 text-slate-400">or</span>
+            <span className="bg-white dark:bg-[#0F1A2B] px-3 text-slate-500 dark:text-slate-400">
+              or
+            </span>
           </div>
         </div>
 

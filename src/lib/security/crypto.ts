@@ -72,29 +72,33 @@ export function getKycIdentifierHmacSecret(): string | null {
 }
 
 /**
- * Computes a domain-separated keyed HMAC-SHA256 digest of a verified 11-digit BVN/NIN.
+ * Computes a domain-separated keyed HMAC-SHA256 digest of a verified KYC identifier
+ * (11-digit BVN/NIN or normalized uppercase alphanumeric passport number/document token).
  * Never persists or logs raw PII; enables constant-time Step 1 -> Step 2 verification.
  */
 export function computeKycIdentifierHmac(
-  identityType: 'BVN' | 'NIN',
+  identityType: 'BVN' | 'NIN' | 'PASSPORT',
   identityNumber: string,
 ): string | null {
   const secret = getKycIdentifierHmacSecret();
   if (!secret) {
     return null;
   }
-  const normalizedDigits = identityNumber.replace(/\D/g, '');
+  const normalizedValue =
+    identityType === 'PASSPORT'
+      ? identityNumber.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
+      : identityNumber.replace(/\D/g, '');
   return crypto
     .createHmac('sha256', secret)
-    .update(`paysplit:kyc:v1:${identityType}:${normalizedDigits}`)
+    .update(`paysplit:kyc:v1:${identityType}:${normalizedValue}`)
     .digest('hex');
 }
 
 /**
- * Constant-time comparison of a submitted BVN/NIN against a persisted HMAC digest.
+ * Constant-time comparison of a submitted KYC identifier against a persisted HMAC digest.
  */
 export function verifyKycIdentifierHmac(
-  identityType: 'BVN' | 'NIN',
+  identityType: 'BVN' | 'NIN' | 'PASSPORT',
   identityNumber: string,
   storedHexDigest: string,
 ): boolean | null {

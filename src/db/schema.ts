@@ -76,7 +76,11 @@ export const verificationStatusEnum = pgEnum('verification_status', [
   'REVERIFICATION_REQUIRED',
 ]);
 
-export const identityTypeEnum = pgEnum('identity_type', ['BVN', 'NIN']);
+export const identityTypeEnum = pgEnum('identity_type', [
+  'BVN',
+  'NIN',
+  'PASSPORT',
+]);
 
 export const salaryInflowStatusEnum = pgEnum('salary_inflow_status', [
   'pending',

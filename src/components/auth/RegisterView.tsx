@@ -105,16 +105,16 @@ export function RegisterView({
 
   return (
     <AuthShell
-      title="Create your PaySplit account"
-      subtitle="Start by verifying your email, then complete your profile setup to prepare for identity verification."
+      title="Create Account"
+      subtitle="Verify your email first, then complete Nigerian KYC to unlock automated salary splits."
       onNavigate={onNavigate}
       footer={
-        <p className="text-slate-600">
+        <p className="text-slate-600 dark:text-slate-300">
           Already have an account?{' '}
           <button
             type="button"
             onClick={() => onNavigate('/login')}
-            className="font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+            className="font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
           >
             Sign in
           </button>
@@ -128,9 +128,9 @@ export function RegisterView({
           </AlertBanner>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <div>
-            <Label htmlFor="register-first-name">First name</Label>
+            <Label htmlFor="register-first-name">First Name</Label>
             <Input
               id="register-first-name"
               name="firstName"
@@ -146,7 +146,7 @@ export function RegisterView({
           </div>
 
           <div>
-            <Label htmlFor="register-last-name">Last name</Label>
+            <Label htmlFor="register-last-name">Last Name</Label>
             <Input
               id="register-last-name"
               name="lastName"
@@ -163,7 +163,7 @@ export function RegisterView({
         </div>
 
         <div>
-          <Label htmlFor="register-email">Work or personal email</Label>
+          <Label htmlFor="register-email">Email Address</Label>
           <Input
             id="register-email"
             name="email"
@@ -198,7 +198,7 @@ export function RegisterView({
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
             >
               {showPassword ? (
                 <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -217,12 +217,16 @@ export function RegisterView({
               <li
                 key={rule.label}
                 className={`flex items-center gap-1.5 ${
-                  rule.ok ? 'text-emerald-700 font-medium' : 'text-slate-500'
+                  rule.ok
+                    ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                    : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
                 <Check
                   className={`h-3.5 w-3.5 shrink-0 ${
-                    rule.ok ? 'text-emerald-600' : 'text-slate-300'
+                    rule.ok
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-300 dark:text-slate-600'
                   }`}
                   aria-hidden="true"
                 />
@@ -233,7 +237,7 @@ export function RegisterView({
         </div>
 
         <div>
-          <Label htmlFor="register-confirm-password">Confirm password</Label>
+          <Label htmlFor="register-confirm-password">Confirm Password</Label>
           <Input
             id="register-confirm-password"
             name="confirmPassword"
@@ -255,15 +259,17 @@ export function RegisterView({
           isLoading={submitting}
           loadingLabel="Creating account..."
         >
-          Create account
+          Confirm
         </Button>
 
-        <div className="relative py-2">
+        <div className="relative py-1">
           <div className="absolute inset-0 flex items-center">
-            <span className="w-full border-t border-slate-200" />
+            <span className="w-full border-t border-slate-200 dark:border-[#22344D]" />
           </div>
           <div className="relative flex justify-center text-xs">
-            <span className="bg-white px-3 text-slate-400">or</span>
+            <span className="bg-white dark:bg-[#0F1A2B] px-3 text-slate-500 dark:text-slate-400">
+              or
+            </span>
           </div>
         </div>
 

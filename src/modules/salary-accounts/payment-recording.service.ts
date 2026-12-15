@@ -159,7 +159,7 @@ export function validateProviderFeeBreakdown(input: {
 }
 
 export interface ConfirmedIncomingCreditInput {
-  sourceChannel: 'webhook' | 'polling';
+  sourceChannel: 'webhook' | 'polling' | 'sandbox_admin_deposit';
   providerName: string;
   providerEventId: string;
   providerTransactionId: string | null;
@@ -227,28 +227,48 @@ export async function recordConfirmedSalaryCreditInTx(
     };
   }
 
-  if (
-    account.providerMode &&
-    credit.providerMode &&
-    account.providerMode.toLowerCase() !== credit.providerMode.toLowerCase()
-  ) {
-    return {
-      outcome: 'rejected',
-      processingStatus: 'mode_mismatch',
-      reason: `Transaction mode ${credit.providerMode} does not match account mode ${account.providerMode}.`,
-    };
-  }
+  if (credit.sourceChannel === 'sandbox_admin_deposit') {
+    if (
+      account.providerMode &&
+      account.providerMode.trim().toLowerCase() === 'live'
+    ) {
+      return {
+        outcome: 'rejected',
+        processingStatus: 'mode_mismatch',
+        reason: 'Sandbox admin test deposits cannot target a Live salary account.',
+      };
+    }
+    if (credit.providerMode?.trim().toLowerCase() !== 'test') {
+      return {
+        outcome: 'rejected',
+        processingStatus: 'mode_mismatch',
+        reason: 'Sandbox admin test deposits must use Test providerMode.',
+      };
+    }
+  } else {
+    if (
+      account.providerMode &&
+      credit.providerMode &&
+      account.providerMode.toLowerCase() !== credit.providerMode.toLowerCase()
+    ) {
+      return {
+        outcome: 'rejected',
+        processingStatus: 'mode_mismatch',
+        reason: `Transaction mode ${credit.providerMode} does not match account mode ${account.providerMode}.`,
+      };
+    }
 
-  if (
-    account.providerProductId &&
-    credit.providerProductId &&
-    account.providerProductId !== credit.providerProductId
-  ) {
-    return {
-      outcome: 'rejected',
-      processingStatus: 'product_mismatch',
-      reason: 'Transaction productId does not match provisioned account productId.',
-    };
+    if (
+      account.providerProductId &&
+      credit.providerProductId &&
+      account.providerProductId !== credit.providerProductId
+    ) {
+      return {
+        outcome: 'rejected',
+        processingStatus: 'product_mismatch',
+        reason: 'Transaction productId does not match provisioned account productId.',
+      };
+    }
   }
 
   if (

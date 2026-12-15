@@ -352,6 +352,62 @@ export const initiateBeneficiaryPayoutSchema = z
 
 export const reconcilePayoutSchema = z.object({}).strict();
 
+export const adminSandboxDepositSchema = z
+  .object({
+    profileId: z.string().uuid('Select a valid customer profile UUID.'),
+    amountNgn: z
+      .number()
+      .finite('Enter a valid positive amount in NGN.')
+      .positive('Deposit amount must be greater than zero.')
+      .max(500_000_000, 'Deposit amount exceeds maximum sandbox test ceiling.')
+      .optional(),
+    amountMinor: z
+      .number()
+      .refine((v) => Number.isSafeInteger(v) && v > 0, {
+        message: 'amountMinor must be a positive safe integer in kobo.',
+      })
+      .max(50_000_000_000, 'Deposit amount exceeds maximum sandbox test ceiling.')
+      .optional(),
+    reference: z
+      .string()
+      .trim()
+      .min(4, 'Idempotency reference must be at least 4 characters.')
+      .max(80, 'Idempotency reference must be 80 characters or fewer.')
+      .regex(
+        /^[A-Za-z0-9._:-]+$/,
+        'Reference may contain only letters, digits, dots, underscores, colons, and hyphens.',
+      ),
+    payerName: z
+      .string()
+      .trim()
+      .min(2, 'Payer name must be at least 2 characters.')
+      .max(120, 'Payer name must be 120 characters or fewer.')
+      .optional(),
+    narration: z
+      .string()
+      .trim()
+      .min(2, 'Narration must be at least 2 characters.')
+      .max(140, 'Narration must be 140 characters or fewer.')
+      .optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.amountNgn === undefined && data.amountMinor === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amountNgn'],
+        message: 'Provide a positive deposit amount in NGN or minor units.',
+      });
+    }
+    if (data.amountNgn !== undefined && data.amountMinor !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amountMinor'],
+        message: 'Provide either amountNgn or amountMinor, not both.',
+      });
+    }
+  });
+
 export const uuidParamSchema = z.string().uuid('Provide a valid UUID identifier.');
 
 

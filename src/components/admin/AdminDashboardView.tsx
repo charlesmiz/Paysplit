@@ -3,11 +3,16 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Building2,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
   Eye,
+  FlaskConical,
   RefreshCw,
   Search,
   ShieldCheck,
   Users,
+  Wallet,
 } from 'lucide-react';
 import { AdminPayoutsPanel } from './AdminPayoutsPanel.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
@@ -21,14 +26,20 @@ import {
   formatDateTime,
   formatNgnFromMinor,
   formatShortDate,
+  getGreetingByHour,
+  maskAccountForDisplay,
 } from '../../shared/utilities/format.ts';
 import {
   AlertBanner,
   Button,
+  IceCard,
   Input,
+  Label,
+  PaginationBar,
   Skeleton,
   Surface,
 } from '../ui/primitives.tsx';
+import { getWalletPastelTheme } from '../ui/walletTheme.tsx';
 
 type AdminSection = 'overview' | 'payouts' | 'users' | 'settings';
 type CustomerDetailTab =
@@ -38,16 +49,16 @@ type CustomerDetailTab =
   | 'beneficiaries'
   | 'profile';
 
+const PAGE_SIZE = 10;
+
 /**
  * Figma-aligned Administrator Console:
- * - p56: Admin Dashboard Overview (4 KPIs + Recent Users + Recent Confirmed Inflows)
- * - p57/p64: Manage Users directory (KPIs + Search + All/Verified/Unverified filter + Inspect action)
- * - p58–62: 5-tab User Detail drill-down (Transactions | Split Rules | Wallets | Beneficiaries | Profile & Verification)
- * - p63: Admin Settings & Governance overview
+ * - P56: Admin Dashboard Overview (Greeting + 4 IceCard KPIs + searchable Recent Users & Confirmed Inflows)
+ * - P57: Manage Users directory (Breadcrumb + 3 IceCard KPIs + Search + All/Verified/Unverified + PaginationBar)
+ * - P58–P62: 5-tab User Detail drill-down (Transactions | Split Rules | Pastel Wallets | Masked Beneficiaries | KYC & Details)
+ * - P63: Admin Settings & Governance overview (Breadcrumb + left IceCard admin profile + right governance card)
  *
- * Note on PRD alignment: PaySplit is a personal salary collection & splitting platform, not employer payroll software.
- * Accordingly, employer "Pay salary" disbursement triggers shown in Figma p56/p57/p64 are intentionally replaced
- * with real confirmed HePaid salary inflow tracking.
+ * Employer "Pay salary" triggers (Figma P57/P64) are intentionally excluded per PaySplit PRD.
  */
 export function AdminDashboardView({
   activeSection = 'overview',
@@ -76,7 +87,11 @@ export function AdminDashboardView({
     totalConfirmedInflowsMinor: 0,
   });
 
-  // Directory filters (Figma p57/p64)
+  // Overview table search filters (P56)
+  const [overviewUserSearch, setOverviewUserSearch] = React.useState('');
+  const [overviewInflowSearch, setOverviewInflowSearch] = React.useState('');
+
+  // Directory filters & pagination (P57)
   const [query, setQuery] = React.useState('');
   const [kycFilter, setKycFilter] = React.useState<
     'all' | 'verified' | 'unverified'
@@ -84,8 +99,9 @@ export function AdminDashboardView({
   const [roleFilter, setRoleFilter] = React.useState<
     'customer' | 'admin' | 'all'
   >('customer');
+  const [usersPage, setUsersPage] = React.useState(1);
 
-  // Customer detail drill-down (Figma p58–62)
+  // Customer detail drill-down (P58–P62)
   const [selectedCustomerId, setSelectedCustomerId] = React.useState<
     string | null
   >(null);
@@ -95,6 +111,34 @@ export function AdminDashboardView({
   const [detailError, setDetailError] = React.useState<string | null>(null);
   const [detailTab, setDetailTab] =
     React.useState<CustomerDetailTab>('transactions');
+  const [detailTxSearch, setDetailTxSearch] = React.useState('');
+  const [detailTxPage, setDetailTxPage] = React.useState(1);
+
+  // Batch 1: Deposit Reconciliation state (Overview + Customer Detail)
+  const [reconcilingDeposits, setReconcilingDeposits] = React.useState(false);
+  const [reconcileNotice, setReconcileNotice] = React.useState<{
+    tone: 'success' | 'info' | 'warning' | 'error';
+    title: string;
+    message: string;
+  } | null>(null);
+
+  // Batch 1: Sandbox Simulated Pay-In state (non-production only)
+  const [simAmountNgn, setSimAmountNgn] = React.useState('250000');
+  const [simReference, setSimReference] = React.useState(
+    () => `SIM-PAY-${Date.now().toString(36).toUpperCase()}`,
+  );
+  const [simPayerName, setSimPayerName] = React.useState(
+    'Sandbox Payroll Test Employer',
+  );
+  const [simNarration, setSimNarration] = React.useState(
+    'Simulated monthly salary pay-in (sandbox test)',
+  );
+  const [simSubmitting, setSimSubmitting] = React.useState(false);
+  const [simNotice, setSimNotice] = React.useState<{
+    tone: 'success' | 'error';
+    title: string;
+    message: string;
+  } | null>(null);
 
   const loadDirectory = React.useCallback(async () => {
     setLoading(true);
@@ -124,13 +168,20 @@ export function AdminDashboardView({
     setSelectedCustomerId(null);
     setDetailData(null);
     setDetailError(null);
+    setReconcileNotice(null);
+    setSimNotice(null);
   }, [activeSection]);
 
   const inspectCustomer = React.useCallback(async (profileId: string) => {
     setSelectedCustomerId(profileId);
     setDetailTab('transactions');
+    setDetailTxSearch('');
+    setDetailTxPage(1);
     setDetailLoading(true);
     setDetailError(null);
+    setReconcileNotice(null);
+    setSimNotice(null);
+    setSimReference(`SIM-PAY-${Date.now().toString(36).toUpperCase()}`);
     try {
       const res = await authApi.getAdminCustomerDetail(profileId);
       setDetailData(res.data);
@@ -145,13 +196,161 @@ export function AdminDashboardView({
     }
   }, []);
 
+  const handleReconcileDeposits = React.useCallback(
+    async (profileId?: string) => {
+      setReconcilingDeposits(true);
+      setReconcileNotice(null);
+      try {
+        const res = await authApi.reconcileSalaryAccounts(
+          profileId ? { profileId } : {},
+        );
+        const batch = res.data;
+        if (batch.accountsFailed > 0 && batch.totalNewlyCreditedCount === 0) {
+          const firstErr = batch.errors[0];
+          setReconcileNotice({
+            tone: 'error',
+            title: 'Deposit Reconciliation Encountered Errors',
+            message: firstErr
+              ? `${firstErr.message} (${batch.accountsFailed} account${batch.accountsFailed === 1 ? '' : 's'} failed).`
+              : `${batch.accountsFailed} account${batch.accountsFailed === 1 ? '' : 's'} failed during reconciliation.`,
+          });
+        } else if (batch.totalNewlyCreditedCount > 0) {
+          setReconcileNotice({
+            tone: 'success',
+            title: `${batch.totalNewlyCreditedCount} New Deposit${batch.totalNewlyCreditedCount === 1 ? '' : 's'} Reconciled`,
+            message: `Credited ${formatNgnFromMinor(batch.totalNewlyCreditedNetMinor)} across ${batch.accountsProcessed} account${batch.accountsProcessed === 1 ? '' : 's'} (${batch.totalTransactionsScanned} scanned).`,
+          });
+        } else if (batch.skippedOverlapCount > 0 && batch.accountsProcessed === 0) {
+          setReconcileNotice({
+            tone: 'info',
+            title: 'Reconciliation Already Running',
+            message:
+              'Another reconciliation run is currently active. Please wait a moment before retrying.',
+          });
+        } else if (batch.totalAnomalyCount > 0) {
+          setReconcileNotice({
+            tone: 'warning',
+            title: 'No New Eligible Deposits Found',
+            message: `Checked ${batch.accountsProcessed} account${batch.accountsProcessed === 1 ? '' : 's'} (${batch.totalTransactionsScanned} transactions scanned, ${batch.totalAnomalyCount} anomalies flagged).`,
+          });
+        } else {
+          setReconcileNotice({
+            tone: 'info',
+            title: 'No New Deposits Found',
+            message: `Checked ${batch.accountsProcessed} active salary account${batch.accountsProcessed === 1 ? '' : 's'} (${batch.totalTransactionsScanned} transactions scanned). All confirmed deposits are already recorded.`,
+          });
+        }
+
+        await loadDirectory();
+        if (profileId) {
+          const refreshed = await authApi.getAdminCustomerDetail(profileId);
+          setDetailData(refreshed.data);
+        }
+      } catch (err) {
+        setReconcileNotice({
+          tone: 'error',
+          title: 'Reconciliation Failed',
+          message:
+            err instanceof ApiRequestError
+              ? err.message
+              : 'Unable to reconcile HePaid salary deposits right now.',
+        });
+      } finally {
+        setReconcilingDeposits(false);
+      }
+    },
+    [loadDirectory],
+  );
+
+  const handleSimulatedPayIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCustomerId) return;
+    setSimNotice(null);
+
+    const parsedNgn = Number(simAmountNgn.trim());
+    if (!Number.isFinite(parsedNgn) || parsedNgn <= 0) {
+      setSimNotice({
+        tone: 'error',
+        title: 'Invalid Deposit Amount',
+        message: 'Enter a positive NGN amount greater than zero.',
+      });
+      return;
+    }
+    const cleanRef = simReference.trim();
+    if (cleanRef.length < 4) {
+      setSimNotice({
+        tone: 'error',
+        title: 'Invalid Reference',
+        message: 'Provide a unique reference (at least 4 characters).',
+      });
+      return;
+    }
+
+    setSimSubmitting(true);
+    try {
+      const res = await authApi.createAdminSandboxDeposit({
+        profileId: selectedCustomerId,
+        amountNgn: parsedNgn,
+        reference: cleanRef,
+        payerName: simPayerName.trim() || undefined,
+        narration: simNarration.trim() || undefined,
+      });
+      setSimNotice({
+        tone: 'success',
+        title: 'Simulated Pay-In Recorded (Not an Actual HePaid Payment)',
+        message: `Credited ${formatNgnFromMinor(res.data.amountMinor)} to the customer's PaySplit ledger (Ref: ${res.data.providerTransactionRef}). Split allocation was NOT auto-executed — customer can review and execute splits manually.`,
+      });
+      setSimReference(`SIM-PAY-${Date.now().toString(36).toUpperCase()}`);
+      await loadDirectory();
+      const refreshed = await authApi.getAdminCustomerDetail(selectedCustomerId);
+      setDetailData(refreshed.data);
+    } catch (err) {
+      setSimNotice({
+        tone: 'error',
+        title: 'Simulated Pay-In Rejected',
+        message:
+          err instanceof ApiRequestError
+            ? err.message
+            : 'Unable to record simulated sandbox pay-in.',
+      });
+    } finally {
+      setSimSubmitting(false);
+    }
+  };
+
   const formatLabel = (raw: string) =>
     raw
       .split('_')
       .map((s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase())
       .join(' ');
 
+  const todayFormatted = new Date().toLocaleDateString('en-NG', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+
   const customerRowsOnly = customers.filter((c) => c.role === 'customer');
+
+  const filteredOverviewUsers = customerRowsOnly.filter((row) => {
+    if (!overviewUserSearch.trim()) return true;
+    const q = overviewUserSearch.trim().toLowerCase();
+    return (
+      `${row.firstName} ${row.lastName}`.toLowerCase().includes(q) ||
+      row.email.toLowerCase().includes(q)
+    );
+  });
+
+  const filteredOverviewInflows = recentInflows.filter((inf) => {
+    if (!overviewInflowSearch.trim()) return true;
+    const q = overviewInflowSearch.trim().toLowerCase();
+    return (
+      inf.customerName.toLowerCase().includes(q) ||
+      inf.providerTransactionRef.toLowerCase().includes(q) ||
+      (inf.payerName ?? '').toLowerCase().includes(q)
+    );
+  });
 
   const filteredDirectory = customers.filter((row) => {
     if (roleFilter === 'customer' && row.role !== 'customer') return false;
@@ -170,16 +369,103 @@ export function AdminDashboardView({
     );
   });
 
+  const usersTotalPages = Math.max(
+    1,
+    Math.ceil(filteredDirectory.length / PAGE_SIZE),
+  );
+  const pagedDirectory = filteredDirectory.slice(
+    (usersPage - 1) * PAGE_SIZE,
+    usersPage * PAGE_SIZE,
+  );
+
   // =========================================================================
-  // Drill-down: Figma p58–62 Customer Detail (5 Tabs)
+  // Drill-down: Figma P58–P62 Customer Detail (5 Tabs)
   // =========================================================================
   if (selectedCustomerId) {
     const ctx = detailData?.context;
+    const initials = ctx
+      ? `${ctx.profile.firstName.charAt(0)}${ctx.profile.lastName.charAt(0)}`.toUpperCase()
+      : 'CU';
+
+    const filteredDetailTx = (detailData?.transactions ?? []).filter((tx) => {
+      if (!detailTxSearch.trim()) return true;
+      const q = detailTxSearch.trim().toLowerCase();
+      return (
+        tx.reference.toLowerCase().includes(q) ||
+        tx.destinationLabel.toLowerCase().includes(q) ||
+        tx.category.toLowerCase().includes(q)
+      );
+    });
+    const detailTxTotalPages = Math.max(
+      1,
+      Math.ceil(filteredDetailTx.length / PAGE_SIZE),
+    );
+    const pagedDetailTx = filteredDetailTx.slice(
+      (detailTxPage - 1) * PAGE_SIZE,
+      detailTxPage * PAGE_SIZE,
+    );
 
     return (
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+          <div className="space-y-1.5">
+            <nav
+              aria-label="Breadcrumb"
+              className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCustomerId(null);
+                  setDetailData(null);
+                  onSelectSection?.('users');
+                }}
+                className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Manage Users
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                {ctx
+                  ? `${ctx.profile.firstName} ${ctx.profile.lastName}`
+                  : 'Customer Details'}
+              </span>
+            </nav>
+
+            <div className="flex items-center gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0B1E3D] dark:bg-[#132944] text-sm font-bold text-white dark:text-[#7DD3FC]">
+                {initials}
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
+                    {ctx
+                      ? `${ctx.profile.firstName} ${ctx.profile.lastName}`
+                      : 'Customer Details'}
+                  </h1>
+                  {ctx && (
+                    <span
+                      className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                        ctx.kyc.overallStatus === 'APPROVED'
+                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-amber-50 text-amber-800 dark:bg-amber-950/55 dark:text-amber-200'
+                      }`}
+                    >
+                      KYC {formatLabel(ctx.kyc.overallStatus)}
+                    </span>
+                  )}
+                </div>
+                {ctx && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {ctx.profile.email} · Joined{' '}
+                    {formatShortDate(ctx.profile.createdAt)}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="outline"
               size="sm"
@@ -188,35 +474,32 @@ export function AdminDashboardView({
                 setDetailData(null);
               }}
             >
-              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Back to Users</span>
             </Button>
-            <div>
-              <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900">
-                {ctx
-                  ? `${ctx.profile.firstName} ${ctx.profile.lastName}`
-                  : 'Customer Details'}
-              </h1>
-              {ctx && (
-                <p className="text-xs text-slate-500">
-                  {ctx.profile.email} · Joined{' '}
-                  {formatShortDate(ctx.profile.createdAt)} · KYC{' '}
-                  {formatLabel(ctx.kyc.overallStatus)}
-                </p>
-              )}
-            </div>
+            {ctx?.salaryAccount.status === 'active' && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleReconcileDeposits(selectedCustomerId)}
+                isLoading={reconcilingDeposits}
+                loadingLabel="Reconciling..."
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reconcile Deposits</span>
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void inspectCustomer(selectedCustomerId)}
+              isLoading={detailLoading}
+              loadingLabel="Refreshing..."
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Refresh</span>
+            </Button>
           </div>
-
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void inspectCustomer(selectedCustomerId)}
-            isLoading={detailLoading}
-            loadingLabel="Refreshing..."
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Refresh</span>
-          </Button>
         </div>
 
         {detailError && (
@@ -225,59 +508,185 @@ export function AdminDashboardView({
           </AlertBanner>
         )}
 
-        {/* 4 Summary KPIs (Figma p58–62) */}
+        {reconcileNotice && (
+          <AlertBanner tone={reconcileNotice.tone} title={reconcileNotice.title}>
+            {reconcileNotice.message}
+          </AlertBanner>
+        )}
+
+        {/* Batch 1: Clearly Labelled Sandbox Simulated Pay-In (Non-Production Only) */}
+        {!detailLoading &&
+          detailData?.sandboxDepositEnabled &&
+          ctx &&
+          ctx.kyc.overallStatus === 'APPROVED' &&
+          ctx.salaryAccount.status === 'active' && (
+            <Surface className="p-5 border-amber-300 dark:border-amber-700/70 bg-amber-50/40 dark:bg-amber-950/25 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <FlaskConical
+                    className="h-5 w-5 text-amber-700 dark:text-amber-300 mt-0.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                        Simulated Salary Pay-In (Sandbox Test Tool)
+                      </h2>
+                      <span className="inline-flex rounded-full bg-amber-100 dark:bg-amber-950/80 border border-amber-300 dark:border-amber-700 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-900 dark:text-amber-200">
+                        Simulated Pay-In — Not an actual HePaid payment
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                      Because HePaid&apos;s Product API does not expose a sandbox
+                      inbound transfer simulator, this non-production admin tool
+                      records a verified test salary credit through PaySplit&apos;s
+                      double-entry ledger using an isolated Test clearing
+                      account. Split allocation is not auto-triggered.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {simNotice && (
+                <AlertBanner tone={simNotice.tone} title={simNotice.title}>
+                  {simNotice.message}
+                </AlertBanner>
+              )}
+
+              <form
+                onSubmit={(e) => void handleSimulatedPayIn(e)}
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end"
+              >
+                <div>
+                  <Label htmlFor="sim-amount-ngn">Amount (NGN) *</Label>
+                  <Input
+                    id="sim-amount-ngn"
+                    type="number"
+                    min="1"
+                    step="0.01"
+                    value={simAmountNgn}
+                    onChange={(e) => setSimAmountNgn(e.target.value)}
+                    placeholder="250000"
+                    required
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="sim-reference">
+                      Idempotency Reference *
+                    </Label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSimReference(
+                          `SIM-PAY-${Date.now().toString(36).toUpperCase()}`,
+                        )
+                      }
+                      className="text-[11px] font-semibold text-[#0F84D4] dark:text-[#55BCFB] hover:underline cursor-pointer"
+                    >
+                      New Ref
+                    </button>
+                  </div>
+                  <Input
+                    id="sim-reference"
+                    type="text"
+                    value={simReference}
+                    onChange={(e) => setSimReference(e.target.value)}
+                    placeholder="SIM-PAY-001"
+                    required
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="sim-payer">Payer Name</Label>
+                  <Input
+                    id="sim-payer"
+                    type="text"
+                    value={simPayerName}
+                    onChange={(e) => setSimPayerName(e.target.value)}
+                    placeholder="Sandbox Payroll Test Employer"
+                  />
+                </div>
+                <div>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    className="w-full"
+                    isLoading={simSubmitting}
+                    loadingLabel="Crediting..."
+                  >
+                    Record Simulated Pay-In
+                  </Button>
+                </div>
+                <div className="sm:col-span-2 lg:col-span-4">
+                  <Label htmlFor="sim-narration">Narration (Optional)</Label>
+                  <Input
+                    id="sim-narration"
+                    type="text"
+                    value={simNarration}
+                    onChange={(e) => setSimNarration(e.target.value)}
+                    placeholder="Simulated monthly salary pay-in (sandbox test)"
+                  />
+                </div>
+              </form>
+            </Surface>
+          )}
+
+        {/* 4 IceCard Summary KPIs (Figma P58–P62) */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           {detailLoading || !detailData ? (
             Array.from({ length: 4 }).map((_, i) => (
-              <Surface key={i} className="p-4">
+              <IceCard key={i}>
                 <Skeleton className="h-4 w-24" />
                 <Skeleton className="mt-2 h-7 w-28" />
-              </Surface>
+              </IceCard>
             ))
           ) : (
             <>
-              <Surface className="p-4">
-                <p className="text-xs font-medium text-slate-500">
+              <IceCard>
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   Confirmed Ledger Balance
                 </p>
-                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums">
                   {formatNgnFromMinor(detailData.confirmedBalanceMinor)}
                 </p>
-              </Surface>
-              <Surface className="p-4">
-                <p className="text-xs font-medium text-slate-500">
+              </IceCard>
+              <IceCard>
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   Active Wallets
                 </p>
-                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 tabular-nums">
-                  {detailData.wallets.filter((w) => w.status === 'active').length}
+                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+                  {
+                    detailData.wallets.filter((w) => w.status === 'active')
+                      .length
+                  }
                 </p>
-              </Surface>
-              <Surface className="p-4">
-                <p className="text-xs font-medium text-slate-500">
+              </IceCard>
+              <IceCard>
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   Active Split Rules
                 </p>
-                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums">
                   {
                     detailData.splitRules.filter((r) => r.status === 'active')
                       .length
                   }
                 </p>
-              </Surface>
-              <Surface className="p-4">
-                <p className="text-xs font-medium text-slate-500">
+              </IceCard>
+              <IceCard>
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   Saved Beneficiaries
                 </p>
-                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                <p className="mt-1.5 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums">
                   {detailData.beneficiaries.length}
                 </p>
-              </Surface>
+              </IceCard>
             </>
           )}
         </div>
 
-        {/* 5 Tabs (Figma p58, p59, p60, p61, p62) */}
+        {/* 5 Tabs (Figma P58–P62 underline active state) */}
         <div
-          className="flex flex-wrap items-center gap-1 border-b border-slate-200 pb-2"
+          className="flex flex-wrap items-center gap-1 border-b border-slate-200 dark:border-[#22344D]"
           role="tablist"
           aria-label="Customer detail sections"
         >
@@ -287,7 +696,7 @@ export function AdminDashboardView({
               { id: 'splits', label: 'Split Rules' },
               { id: 'wallets', label: 'Wallets' },
               { id: 'beneficiaries', label: 'Beneficiaries' },
-              { id: 'profile', label: 'Profile & Verification' },
+              { id: 'profile', label: 'KYC & Details' },
             ] as const
           ).map((tab) => (
             <button
@@ -296,10 +705,10 @@ export function AdminDashboardView({
               role="tab"
               aria-selected={detailTab === tab.id}
               onClick={() => setDetailTab(tab.id)}
-              className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+              className={`border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
                 detailTab === tab.id
-                  ? 'bg-[#0B1E3D] text-white'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  ? 'border-[#2DA9F8] text-slate-900 dark:text-white'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               {tab.label}
@@ -315,24 +724,40 @@ export function AdminDashboardView({
           </Surface>
         ) : (
           <>
-            {/* Tab 1: Transactions (Figma p58) */}
+            {/* Tab 1: Transactions (Figma P58) */}
             {detailTab === 'transactions' && (
               <Surface className="overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-                  <h2 className="font-display text-sm font-bold text-slate-900">
-                    Ledger Transactions ({detailData.transactions.length})
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    Total Confirmed Inflows:{' '}
-                    <span className="font-mono font-semibold text-slate-900">
-                      {formatNgnFromMinor(detailData.totalConfirmedInflowsMinor)}
-                    </span>
-                  </p>
+                <div className="px-6 py-4 border-b border-slate-200 dark:border-[#22344D] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                      Ledger Transactions ({detailData.transactions.length})
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Total Confirmed Inflows:{' '}
+                      <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                        {formatNgnFromMinor(
+                          detailData.totalConfirmedInflowsMinor,
+                        )}
+                      </span>
+                    </p>
+                  </div>
+                  <div className="relative w-full sm:w-64">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+                    <Input
+                      value={detailTxSearch}
+                      onChange={(e) => {
+                        setDetailTxSearch(e.target.value);
+                        setDetailTxPage(1);
+                      }}
+                      placeholder="Filter reference or destination..."
+                      className="h-8 pl-8 text-xs"
+                    />
+                  </div>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                         <th className="py-3 px-6">Reference</th>
                         <th className="py-3 px-4">Title</th>
                         <th className="py-3 px-4">Destination</th>
@@ -341,37 +766,39 @@ export function AdminDashboardView({
                         <th className="py-3 px-6 text-right">Date</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100 text-xs">
-                      {detailData.transactions.length === 0 ? (
+                    <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
+                      {pagedDetailTx.length === 0 ? (
                         <tr>
                           <td
                             colSpan={6}
-                            className="py-10 px-6 text-center text-slate-500"
+                            className="py-10 px-6 text-center text-slate-500 dark:text-slate-400"
                           >
-                            No confirmed ledger transactions recorded yet for
-                            this customer.
+                            No confirmed ledger transactions match your filter.
                           </td>
                         </tr>
                       ) : (
-                        detailData.transactions.map((tx) => (
-                          <tr key={tx.id} className="hover:bg-slate-50/70">
-                            <td className="py-3 px-6 font-mono text-slate-700">
+                        pagedDetailTx.map((tx) => (
+                          <tr
+                            key={tx.id}
+                            className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                          >
+                            <td className="py-3 px-6 font-mono text-slate-700 dark:text-slate-200">
                               {tx.reference}
                             </td>
-                            <td className="py-3 px-4 font-medium text-slate-900">
+                            <td className="py-3 px-4 font-medium text-slate-900 dark:text-white">
                               {tx.category}
                             </td>
-                            <td className="py-3 px-4 text-slate-600">
+                            <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
                               {tx.destinationLabel}
                             </td>
-                            <td className="py-3 px-4 font-medium capitalize text-emerald-700">
+                            <td className="py-3 px-4 font-medium capitalize text-emerald-700 dark:text-emerald-300">
                               {tx.status}
                             </td>
                             <td
                               className={`py-3 px-4 text-right font-mono font-semibold tabular-nums ${
                                 tx.direction === 'credit'
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-900'
+                                  ? 'text-emerald-700 dark:text-emerald-300'
+                                  : 'text-slate-900 dark:text-white'
                               }`}
                             >
                               {formatNgnFromMinor(tx.amountMinor, {
@@ -379,7 +806,7 @@ export function AdminDashboardView({
                                 direction: tx.direction,
                               })}
                             </td>
-                            <td className="py-3 px-6 text-right font-mono text-slate-500">
+                            <td className="py-3 px-6 text-right font-mono text-slate-500 dark:text-slate-400">
                               {formatShortDate(tx.occurredAt)}
                             </td>
                           </tr>
@@ -388,21 +815,28 @@ export function AdminDashboardView({
                     </tbody>
                   </table>
                 </div>
+                <PaginationBar
+                  currentPage={detailTxPage}
+                  totalPages={detailTxTotalPages}
+                  totalItems={filteredDetailTx.length}
+                  pageSize={PAGE_SIZE}
+                  onPageChange={setDetailTxPage}
+                />
               </Surface>
             )}
 
-            {/* Tab 2: Split Rules (Figma p59) */}
+            {/* Tab 2: Split Rules */}
             {detailTab === 'splits' && (
               <Surface className="overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-200">
-                  <h2 className="font-display text-sm font-bold text-slate-900">
+                <div className="px-6 py-4 border-b border-slate-200 dark:border-[#22344D]">
+                  <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
                     Configured Split Rules ({detailData.splitRules.length})
                   </h2>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                         <th className="py-3 px-6">Priority</th>
                         <th className="py-3 px-4">Rule Name</th>
                         <th className="py-3 px-4">Destination</th>
@@ -410,34 +844,37 @@ export function AdminDashboardView({
                         <th className="py-3 px-6 text-right">Status</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100 text-xs">
+                    <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
                       {detailData.splitRules.length === 0 ? (
                         <tr>
                           <td
                             colSpan={5}
-                            className="py-10 px-6 text-center text-slate-500"
+                            className="py-10 px-6 text-center text-slate-500 dark:text-slate-400"
                           >
                             No split rules configured yet.
                           </td>
                         </tr>
                       ) : (
                         detailData.splitRules.map((rule) => (
-                          <tr key={rule.id}>
-                            <td className="py-3 px-6 font-mono font-semibold text-slate-700">
+                          <tr
+                            key={rule.id}
+                            className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                          >
+                            <td className="py-3 px-6 font-mono font-semibold text-slate-700 dark:text-slate-200">
                               #{rule.priority}
                             </td>
-                            <td className="py-3 px-4 font-medium text-slate-900">
+                            <td className="py-3 px-4 font-medium text-slate-900 dark:text-white">
                               {rule.name}
                             </td>
-                            <td className="py-3 px-4 text-slate-600">
+                            <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
                               {rule.destinationName} ({rule.destinationType})
                             </td>
-                            <td className="py-3 px-4 font-mono font-semibold text-slate-900">
+                            <td className="py-3 px-4 font-mono font-semibold text-slate-900 dark:text-white">
                               {rule.allocationMethod === 'percentage'
                                 ? `${(rule.allocationValue / 100).toFixed(2)}%`
                                 : formatNgnFromMinor(rule.allocationValue)}
                             </td>
-                            <td className="py-3 px-6 text-right capitalize font-medium text-slate-700">
+                            <td className="py-3 px-6 text-right capitalize font-medium text-slate-700 dark:text-slate-200">
                               {rule.status}
                             </td>
                           </tr>
@@ -449,60 +886,96 @@ export function AdminDashboardView({
               </Surface>
             )}
 
-            {/* Tab 3: Wallets (Figma p60) */}
+            {/* Tab 3: Pastel Wallets with Striped Progress Bars (Figma P59) */}
             {detailTab === 'wallets' && (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {detailData.wallets.length === 0 ? (
-                  <Surface className="md:col-span-2 lg:col-span-3 p-10 text-center text-sm text-slate-500">
+                  <Surface className="md:col-span-2 lg:col-span-3 p-10 text-center text-sm text-slate-500 dark:text-slate-400">
                     This customer has not created any destination wallets yet.
                   </Surface>
                 ) : (
-                  detailData.wallets.map((w) => (
-                    <Surface key={w.id} className="p-5 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                  detailData.wallets.map((w) => {
+                    const theme = getWalletPastelTheme(w.accentColor);
+                    const pct =
+                      w.targetAmountMinor && w.targetAmountMinor > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (w.balanceMinor / w.targetAmountMinor) * 100,
+                            ),
+                          )
+                        : null;
+                    return (
+                      <div
+                        key={w.id}
+                        className={`rounded-2xl border p-5 space-y-3 ${theme.surface}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-white"
+                              style={{ backgroundColor: w.accentColor }}
+                            >
+                              <Wallet className="h-4 w-4" aria-hidden="true" />
+                            </span>
+                            <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                              {w.name}
+                            </h3>
+                          </div>
                           <span
-                            className="h-3 w-3 rounded-full"
-                            style={{ backgroundColor: w.accentColor }}
-                          />
-                          <h3 className="font-display text-sm font-bold text-slate-900">
-                            {w.name}
-                          </h3>
-                        </div>
-                        <span className="text-[11px] font-semibold uppercase text-slate-500">
-                          {w.status}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500">{w.category}</p>
-                      <p className="font-mono text-xl font-bold text-slate-900 tabular-nums">
-                        {formatNgnFromMinor(w.balanceMinor)}
-                      </p>
-                      {w.targetAmountMinor && (
-                        <p className="text-xs text-slate-500">
-                          Target:{' '}
-                          <span className="font-mono font-medium text-slate-700">
-                            {formatNgnFromMinor(w.targetAmountMinor)}
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${theme.badge}`}
+                          >
+                            {w.status}
                           </span>
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-300">
+                          {w.category}
                         </p>
-                      )}
-                    </Surface>
-                  ))
+                        <p className="font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+                          {formatNgnFromMinor(w.balanceMinor)}
+                        </p>
+                        {w.targetAmountMinor ? (
+                          <div className="space-y-1.5">
+                            <div
+                              className={`h-2 w-full rounded-full overflow-hidden ${theme.barTrack}`}
+                            >
+                              <div
+                                className="h-full rounded-full paysplit-striped-bar"
+                                style={{ width: `${Math.max(pct ?? 0, 4)}%` }}
+                              />
+                            </div>
+                            <p className="text-xs text-slate-600 dark:text-slate-300 flex justify-between">
+                              <span>Target</span>
+                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                                {formatNgnFromMinor(w.targetAmountMinor)} (
+                                {pct ?? 0}%)
+                              </span>
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-600 dark:text-slate-300">
+                            No fixed goal target
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })
                 )}
               </div>
             )}
 
-            {/* Tab 4: Beneficiaries (Figma p61) */}
+            {/* Tab 4: Beneficiaries with Strictly Masked Accounts (Figma P60) */}
             {detailTab === 'beneficiaries' && (
               <Surface className="overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-200">
-                  <h2 className="font-display text-sm font-bold text-slate-900">
+                <div className="px-6 py-4 border-b border-slate-200 dark:border-[#22344D]">
+                  <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
                     Saved Beneficiaries ({detailData.beneficiaries.length})
                   </h2>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                         <th className="py-3 px-6">Account Name</th>
                         <th className="py-3 px-4">Bank</th>
                         <th className="py-3 px-4">Account Number</th>
@@ -510,34 +983,35 @@ export function AdminDashboardView({
                         <th className="py-3 px-6 text-right">Status</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100 text-xs">
+                    <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
                       {detailData.beneficiaries.length === 0 ? (
                         <tr>
                           <td
                             colSpan={5}
-                            className="py-10 px-6 text-center text-slate-500"
+                            className="py-10 px-6 text-center text-slate-500 dark:text-slate-400"
                           >
                             No saved beneficiaries recorded for this customer.
                           </td>
                         </tr>
                       ) : (
                         detailData.beneficiaries.map((b) => (
-                          <tr key={b.id}>
-                            <td className="py-3 px-6 font-medium text-slate-900">
+                          <tr
+                            key={b.id}
+                            className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                          >
+                            <td className="py-3 px-6 font-medium text-slate-900 dark:text-white">
                               {b.accountName}
                             </td>
-                            <td className="py-3 px-4 text-slate-600">
+                            <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
                               {b.bankName}
                             </td>
-                            <td className="py-3 px-4 font-mono text-slate-800">
-                              {b.accountNumber.length > 4
-                                ? `••••••${b.accountNumber.slice(-4)}`
-                                : b.accountNumber}
+                            <td className="py-3 px-4 font-mono text-slate-800 dark:text-slate-200">
+                              {b.accountNumberMasked}
                             </td>
-                            <td className="py-3 px-4 text-slate-600">
+                            <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
                               {b.category}
                             </td>
-                            <td className="py-3 px-6 text-right capitalize font-medium text-slate-700">
+                            <td className="py-3 px-6 text-right capitalize font-medium text-slate-700 dark:text-slate-200">
                               {b.status}
                             </td>
                           </tr>
@@ -549,62 +1023,72 @@ export function AdminDashboardView({
               </Surface>
             )}
 
-            {/* Tab 5: Profile & Verification (Figma p62) */}
+            {/* Tab 5: KYC & Details (Figma P62 — 2-col Account/Other Details + KYC Checklist Badges) */}
             {detailTab === 'profile' && ctx && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <Surface className="p-6 space-y-4">
-                  <h2 className="font-display text-sm font-bold text-slate-900 pb-3 border-b border-slate-200">
-                    Identity, Verification &amp; KYC Audit
+                <Surface className="p-6 space-y-5">
+                  <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white pb-3 border-b border-slate-200 dark:border-[#22344D]">
+                    KYC Verification Checklist
                   </h2>
-                  <dl className="space-y-2.5 text-xs">
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Overall KYC Status</dt>
-                      <dd className="font-semibold text-slate-900">
-                        {formatLabel(ctx.kyc.overallStatus)}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Identity Check</dt>
-                      <dd className="font-medium text-slate-800">
-                        {ctx.kyc.identityType ?? 'Not selected'} ·{' '}
-                        {formatLabel(ctx.kyc.identityStatus)}
-                        {ctx.kyc.identityMaskedValue
-                          ? ` (${ctx.kyc.identityMaskedValue})`
-                          : ''}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Biometric Liveness</dt>
-                      <dd className="font-medium text-slate-800">
-                        {formatLabel(ctx.kyc.livenessStatus)}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Face Match</dt>
-                      <dd className="font-medium text-slate-800">
-                        {formatLabel(ctx.kyc.faceMatchStatus)}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Phone</dt>
-                      <dd className="font-mono text-slate-800">
-                        {ctx.profile.phoneNumber ?? '—'}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Country</dt>
-                      <dd className="font-mono text-slate-800">
-                        {ctx.profile.countryCode ?? '—'}
-                      </dd>
-                    </div>
-                  </dl>
+
+                  <div className="space-y-2.5">
+                    {[
+                      {
+                        label: 'Email Ownership Verified',
+                        done: ctx.onboarding.emailVerified,
+                        detail: ctx.profile.emailVerifiedAt
+                          ? formatShortDate(ctx.profile.emailVerifiedAt)
+                          : 'Pending',
+                      },
+                      {
+                        label: `Government ID (${ctx.kyc.identityType ?? 'BVN / NIN'})`,
+                        done: ctx.kyc.identityStatus === 'APPROVED',
+                        detail: `${formatLabel(ctx.kyc.identityStatus)}${ctx.kyc.identityMaskedValue ? ` · ${ctx.kyc.identityMaskedValue}` : ''}`,
+                      },
+                      {
+                        label: 'Biometric Active Liveness',
+                        done: ctx.kyc.livenessStatus === 'APPROVED',
+                        detail: formatLabel(ctx.kyc.livenessStatus),
+                      },
+                      {
+                        label: 'Government Photo Face Match',
+                        done: ctx.kyc.faceMatchStatus === 'APPROVED',
+                        detail: formatLabel(ctx.kyc.faceMatchStatus),
+                      },
+                    ].map((check) => (
+                      <div
+                        key={check.label}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-[#263B59] bg-[#F8FAFC] dark:bg-[#0B1424] px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {check.done ? (
+                            <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          ) : (
+                            <Clock className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                          )}
+                          <span className="font-semibold text-slate-900 dark:text-white truncate">
+                            {check.label}
+                          </span>
+                        </div>
+                        <span
+                          className={`font-medium whitespace-nowrap ${
+                            check.done
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {check.detail}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
 
                   {detailData.kycAuditEvents.length > 0 && (
-                    <div className="pt-3 border-t border-slate-100">
-                      <p className="text-xs font-semibold text-slate-700 mb-2">
+                    <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A]">
+                      <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 mb-2">
                         Recent KYC Audit Events
                       </p>
-                      <ul className="space-y-1.5 text-[11px] text-slate-600">
+                      <ul className="space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
                         {detailData.kycAuditEvents.slice(0, 6).map((evt) => (
                           <li
                             key={evt.id}
@@ -613,7 +1097,7 @@ export function AdminDashboardView({
                             <span>
                               {evt.summary} ({evt.nextOverallStatus})
                             </span>
-                            <span className="font-mono text-slate-400">
+                            <span className="font-mono text-slate-400 dark:text-slate-500">
                               {formatShortDate(evt.createdAt)}
                             </span>
                           </li>
@@ -624,37 +1108,67 @@ export function AdminDashboardView({
                 </Surface>
 
                 <Surface className="p-6 space-y-4">
-                  <h2 className="font-display text-sm font-bold text-slate-900 pb-3 border-b border-slate-200">
-                    Dedicated HePaid Salary Account &amp; Income Profile
+                  <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white pb-3 border-b border-slate-200 dark:border-[#22344D]">
+                    Account &amp; Salary Collection Details
                   </h2>
                   <dl className="space-y-2.5 text-xs">
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Account Status</dt>
-                      <dd className="font-semibold capitalize text-slate-900">
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Phone
+                      </dt>
+                      <dd className="font-mono text-slate-800 dark:text-slate-200">
+                        {ctx.profile.phoneNumber ?? '—'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Country
+                      </dt>
+                      <dd className="font-mono text-slate-800 dark:text-slate-200">
+                        {ctx.profile.countryCode ?? '—'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Salary Account Status
+                      </dt>
+                      <dd className="font-semibold capitalize text-slate-900 dark:text-white">
                         {ctx.salaryAccount.status.replace(/_/g, ' ')}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Account Number</dt>
-                      <dd className="font-mono font-semibold text-slate-900">
-                        {ctx.salaryAccount.accountNumber ?? 'Not provisioned'}
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Account Number
+                      </dt>
+                      <dd className="font-mono font-semibold text-slate-900 dark:text-white">
+                        {ctx.salaryAccount.accountNumber
+                          ? maskAccountForDisplay(
+                              ctx.salaryAccount.accountNumber,
+                            )
+                          : 'Not provisioned'}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Bank Name</dt>
-                      <dd className="font-medium text-slate-800">
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Bank Name
+                      </dt>
+                      <dd className="font-medium text-slate-800 dark:text-slate-200">
                         {ctx.salaryAccount.bankName ?? '—'}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Employer / Source</dt>
-                      <dd className="font-medium text-slate-800">
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Employer / Source
+                      </dt>
+                      <dd className="font-medium text-slate-800 dark:text-slate-200">
                         {detailData.salaryProfile.employerName ?? 'Not set'}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Expected Salary</dt>
-                      <dd className="font-mono font-semibold text-slate-900">
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Expected Salary
+                      </dt>
+                      <dd className="font-mono font-semibold text-slate-900 dark:text-white">
                         {detailData.salaryProfile.expectedMonthlySalaryMinor
                           ? formatNgnFromMinor(
                               detailData.salaryProfile
@@ -664,8 +1178,10 @@ export function AdminDashboardView({
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Expected Payday</dt>
-                      <dd className="font-mono text-slate-800">
+                      <dt className="text-slate-500 dark:text-slate-400">
+                        Expected Payday
+                      </dt>
+                      <dd className="font-mono text-slate-800 dark:text-slate-200">
                         {detailData.salaryProfile.paydayDayOfMonth
                           ? `Day ${detailData.salaryProfile.paydayDayOfMonth} of month`
                           : 'Not set'}
@@ -685,78 +1201,114 @@ export function AdminDashboardView({
   // Section 2: Batch 3C — External Beneficiary Payouts (HePaid Sandbox)
   // =========================================================================
   if (activeSection === 'payouts') {
-    return <AdminPayoutsPanel />;
+    return (
+      <AdminPayoutsPanel
+        onNavigateOverview={() => onSelectSection?.('overview')}
+      />
+    );
   }
 
   // =========================================================================
-  // Section 3: Figma p63 — Admin Settings & Governance
+  // Section 3: Figma P63 — Admin Settings & Governance
   // =========================================================================
   if (activeSection === 'settings') {
+    const adminInitials = authContext
+      ? `${authContext.profile.firstName.charAt(0)}${authContext.profile.lastName.charAt(0)}`.toUpperCase()
+      : 'AD';
+
     return (
       <div className="space-y-6">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+          <nav
+            aria-label="Breadcrumb"
+            className="mb-1.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+          >
+            <button
+              type="button"
+              onClick={() => onSelectSection?.('overview')}
+              className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              Overview
+            </button>
+            <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+            <span className="font-medium text-slate-800 dark:text-slate-200">
+              Settings
+            </span>
+          </nav>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
             Administrator Settings
           </h1>
-          <p className="mt-1 text-sm text-slate-600">
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
             Role-based access controls, audit posture, and platform governance
             details.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <Surface className="p-6 space-y-4">
-            <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200">
-              <ShieldCheck
-                className="h-5 w-5 text-blue-600"
-                aria-hidden="true"
-              />
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Active Administrator Session
-              </h2>
-            </div>
-            <dl className="space-y-3 text-sm">
-              <div className="flex justify-between gap-2">
-                <dt className="text-slate-500">Administrator</dt>
-                <dd className="font-semibold text-slate-900">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <IceCard className="lg:col-span-5 p-6 space-y-5">
+            <div className="flex items-center gap-3.5">
+              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#0B1E3D] dark:bg-[#132944] text-lg font-bold text-white dark:text-[#7DD3FC]">
+                {adminInitials}
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white truncate">
                   {authContext?.profile.firstName}{' '}
                   {authContext?.profile.lastName}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-slate-500">Email</dt>
-                <dd className="font-mono text-xs text-slate-700">
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
                   {authContext?.profile.email}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-slate-500">RBAC Role</dt>
-                <dd className="font-semibold capitalize text-blue-700">
+                </p>
+                <span className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-white/90 dark:bg-[#132944] border border-[#CBE4FF] dark:border-[#1E446E] px-2.5 py-0.5 text-[11px] font-semibold capitalize text-[#0F84D4] dark:text-[#7DD3FC]">
+                  <ShieldCheck className="h-3 w-3" />
                   {authContext?.role.replace('_', ' ')}
-                </dd>
+                </span>
               </div>
+            </div>
+
+            <dl className="pt-4 border-t border-[#CBE4FF]/80 dark:border-[#22344D] space-y-3 text-xs">
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500">Database Security</dt>
-                <dd className="font-medium text-emerald-700">
+                <dt className="text-slate-600 dark:text-slate-300">
+                  Database Security
+                </dt>
+                <dd className="font-semibold text-emerald-700 dark:text-emerald-300">
                   PostgreSQL RLS Enforced
                 </dd>
               </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-600 dark:text-slate-300">
+                  Bootstrap Lock
+                </dt>
+                <dd className="font-semibold text-slate-900 dark:text-white">
+                  Permanently Locked
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-600 dark:text-slate-300">
+                  Account Status
+                </dt>
+                <dd className="font-semibold capitalize text-slate-900 dark:text-white">
+                  {authContext?.profile.accountStatus.replace(/_/g, ' ')}
+                </dd>
+              </div>
             </dl>
-          </Surface>
+          </IceCard>
 
-          <Surface className="p-6 space-y-4">
-            <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200">
+          <Surface className="lg:col-span-7 p-6 space-y-4">
+            <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200 dark:border-[#22344D]">
               <Building2
-                className="h-5 w-5 text-blue-600"
+                className="h-5 w-5 text-[#1897EB] dark:text-[#55BCFB]"
                 aria-hidden="true"
               />
-              <h2 className="font-display text-base font-bold text-slate-900">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
                 Platform Controls &amp; Providers
               </h2>
             </div>
-            <ul className="space-y-2.5 text-xs text-slate-600 leading-relaxed">
+            <ul className="space-y-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               <li>
-                · <strong className="text-slate-900">Identity &amp; KYC:</strong>{' '}
+                ·{' '}
+                <strong className="text-slate-900 dark:text-white">
+                  Identity &amp; KYC:
+                </strong>{' '}
                 Nigerian BVN/NIN verification with hosted active liveness
                 (Bytid) and government-photo face matching via a
                 provider-independent adapter layer. Raw BVN/NIN numbers and
@@ -764,7 +1316,7 @@ export function AdminDashboardView({
               </li>
               <li>
                 ·{' '}
-                <strong className="text-slate-900">
+                <strong className="text-slate-900 dark:text-white">
                   Salary Collection Accounts:
                 </strong>{' '}
                 HePaid dedicated NGN virtual accounts provisioned strictly after
@@ -772,7 +1324,7 @@ export function AdminDashboardView({
               </li>
               <li>
                 ·{' '}
-                <strong className="text-slate-900">
+                <strong className="text-slate-900 dark:text-white">
                   Incoming Payment Confirmation:
                 </strong>{' '}
                 HMAC-SHA256 raw-body webhook signature verification with atomic
@@ -780,7 +1332,7 @@ export function AdminDashboardView({
               </li>
               <li>
                 ·{' '}
-                <strong className="text-slate-900">
+                <strong className="text-slate-900 dark:text-white">
                   External Beneficiary Payouts (Sandbox):
                 </strong>{' '}
                 Manual administrator-confirmed HePaid sandbox transfers with
@@ -795,28 +1347,38 @@ export function AdminDashboardView({
   }
 
   // =========================================================================
-  // Section 1: Figma p56 — Admin Overview
+  // Section 1: Figma P56 — Admin Overview
   // =========================================================================
   if (activeSection === 'overview') {
     return (
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
-            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-              Operations Overview
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              {todayFormatted}
+            </p>
+            <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
+              {getGreetingByHour()}, {authContext?.profile.firstName ?? 'Admin'}
             </h1>
-            <p className="mt-1 text-sm text-slate-600">
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
               Live customer onboarding, Nigerian KYC readiness, and confirmed
               HePaid salary collection inflows.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              onClick={() => onSelectSection?.('payouts')}
-            >
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => onSelectSection?.('payouts')}>
               <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
               <span>Beneficiary Payouts</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleReconcileDeposits()}
+              isLoading={reconcilingDeposits}
+              loadingLabel="Reconciling..."
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Reconcile Deposits</span>
             </Button>
             <Button
               variant="outline"
@@ -845,7 +1407,13 @@ export function AdminDashboardView({
           </AlertBanner>
         )}
 
-        {/* 4 Overview KPIs (Figma p56 adapted to PaySplit PRD) */}
+        {reconcileNotice && (
+          <AlertBanner tone={reconcileNotice.tone} title={reconcileNotice.title}>
+            {reconcileNotice.message}
+          </AlertBanner>
+        )}
+
+        {/* 4 Figma IceCard Overview KPIs (P56) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {[
             {
@@ -869,48 +1437,63 @@ export function AdminDashboardView({
               sub: 'Webhook-confirmed HePaid credits',
             },
           ].map((kpi) => (
-            <Surface key={kpi.label} className="p-5">
-              <p className="text-xs font-medium text-slate-500">{kpi.label}</p>
+            <IceCard key={kpi.label}>
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {kpi.label}
+              </p>
               {loading ? (
                 <Skeleton className="mt-2 h-8 w-24" />
               ) : (
                 <>
-                  <p className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                  <p className="mt-2 font-mono text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
                     {kpi.value}
                   </p>
-                  <p className="mt-1 text-xs text-slate-500">{kpi.sub}</p>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                    {kpi.sub}
+                  </p>
                 </>
               )}
-            </Surface>
+            </IceCard>
           ))}
         </div>
 
-        {/* Two tables: Recent Users + Recent Confirmed Inflows (Figma p56) */}
+        {/* Two searchable tables: Recent Users + Recent Confirmed Inflows (Figma P56) */}
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
           <Surface className="overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Recent Users
-              </h2>
-              <button
-                type="button"
-                onClick={() => onSelectSection?.('users')}
-                className="text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-              >
-                View all
-              </button>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-6 py-4 border-b border-slate-200 dark:border-[#22344D]">
+              <div className="flex items-center gap-3">
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Recent Users
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onSelectSection?.('users')}
+                  className="text-xs font-semibold text-[#1897EB] dark:text-[#55BCFB] hover:text-[#0F84D4] dark:hover:text-[#7DD3FC] cursor-pointer"
+                >
+                  View all
+                </button>
+              </div>
+              <div className="relative w-full sm:w-48">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+                <Input
+                  value={overviewUserSearch}
+                  onChange={(e) => setOverviewUserSearch(e.target.value)}
+                  placeholder="Search user..."
+                  className="h-8 pl-8 text-xs"
+                />
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+                  <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/80 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                     <th className="py-3 px-6">User</th>
                     <th className="py-3 px-4">KYC Status</th>
                     <th className="py-3 px-4">Salary Account</th>
                     <th className="py-3 px-6 text-right">Action</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
                   {loading ? (
                     Array.from({ length: 4 }).map((_, i) => (
                       <tr key={i}>
@@ -919,33 +1502,44 @@ export function AdminDashboardView({
                         </td>
                       </tr>
                     ))
-                  ) : customerRowsOnly.length === 0 ? (
+                  ) : filteredOverviewUsers.length === 0 ? (
                     <tr>
                       <td
                         colSpan={4}
-                        className="py-10 px-6 text-center text-slate-500"
+                        className="py-10 px-6 text-center text-slate-500 dark:text-slate-400"
                       >
-                        No customer accounts registered yet.
+                        No matching customer accounts found.
                       </td>
                     </tr>
                   ) : (
-                    customerRowsOnly.slice(0, 6).map((row) => (
-                      <tr key={row.id} className="hover:bg-blue-50/30">
+                    filteredOverviewUsers.slice(0, 6).map((row) => (
+                      <tr
+                        key={row.id}
+                        className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                      >
                         <td className="py-3 px-6">
-                          <p className="font-semibold text-slate-900">
+                          <p className="font-semibold text-slate-900 dark:text-white">
                             {row.firstName} {row.lastName}
                           </p>
-                          <p className="text-[11px] text-slate-500">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
                             {row.email}
                           </p>
                         </td>
-                        <td className="py-3 px-4 font-medium text-slate-700">
-                          {formatLabel(row.kycOverallStatus)}
+                        <td className="py-3 px-4">
+                          <span
+                            className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                              row.kycOverallStatus === 'APPROVED'
+                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                            }`}
+                          >
+                            {formatLabel(row.kycOverallStatus)}
+                          </span>
                         </td>
-                        <td className="py-3 px-4 text-slate-600">
+                        <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
                           {row.salaryAccountNumber ? (
-                            <span className="font-mono text-slate-900">
-                              {row.salaryAccountNumber}
+                            <span className="font-mono text-slate-900 dark:text-white">
+                              {maskAccountForDisplay(row.salaryAccountNumber)}
                             </span>
                           ) : (
                             formatLabel(row.salaryAccountStatus)
@@ -955,10 +1549,10 @@ export function AdminDashboardView({
                           <button
                             type="button"
                             onClick={() => void inspectCustomer(row.id)}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-700 cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-[#263B59] px-2.5 py-1 font-semibold text-slate-700 dark:text-slate-200 hover:border-[#2DA9F8] hover:text-[#0F84D4] dark:hover:text-[#55BCFB] cursor-pointer"
                           >
                             <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Inspect</span>
+                            <span>View</span>
                           </button>
                         </td>
                       </tr>
@@ -970,23 +1564,36 @@ export function AdminDashboardView({
           </Surface>
 
           <Surface className="overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Recent Confirmed Salary Inflows
-              </h2>
-              <span className="text-xs text-slate-500">HePaid Webhooks</span>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-6 py-4 border-b border-slate-200 dark:border-[#22344D]">
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Recent Confirmed Salary Inflows
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Read-only HePaid webhook-confirmed deposits
+                </p>
+              </div>
+              <div className="relative w-full sm:w-48">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+                <Input
+                  value={overviewInflowSearch}
+                  onChange={(e) => setOverviewInflowSearch(e.target.value)}
+                  placeholder="Search inflow ref..."
+                  className="h-8 pl-8 text-xs"
+                />
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+                  <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/80 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                     <th className="py-3 px-6">Customer</th>
                     <th className="py-3 px-4">Reference</th>
                     <th className="py-3 px-4 text-right">Amount</th>
                     <th className="py-3 px-6 text-right">Confirmed</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
                   {loading ? (
                     Array.from({ length: 4 }).map((_, i) => (
                       <tr key={i}>
@@ -995,40 +1602,43 @@ export function AdminDashboardView({
                         </td>
                       </tr>
                     ))
-                  ) : recentInflows.length === 0 ? (
+                  ) : filteredOverviewInflows.length === 0 ? (
                     <tr>
                       <td
                         colSpan={4}
-                        className="py-10 px-6 text-center text-slate-500"
+                        className="py-10 px-6 text-center text-slate-500 dark:text-slate-400"
                       >
-                        No confirmed salary inflows received yet. Confirmed
+                        No confirmed salary inflows recorded yet. Confirmed
                         HePaid webhook credits appear here automatically.
                       </td>
                     </tr>
                   ) : (
-                    recentInflows.slice(0, 6).map((inf) => (
-                      <tr key={inf.id} className="hover:bg-blue-50/30">
+                    filteredOverviewInflows.slice(0, 6).map((inf) => (
+                      <tr
+                        key={inf.id}
+                        className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                      >
                         <td className="py-3 px-6">
                           <button
                             type="button"
                             onClick={() => void inspectCustomer(inf.profileId)}
-                            className="text-left hover:text-blue-700 cursor-pointer"
+                            className="text-left hover:text-[#1897EB] dark:hover:text-[#55BCFB] cursor-pointer"
                           >
-                            <p className="font-semibold text-slate-900">
+                            <p className="font-semibold text-slate-900 dark:text-white">
                               {inf.customerName}
                             </p>
-                            <p className="text-[11px] text-slate-500">
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
                               {inf.payerName ?? inf.customerEmail}
                             </p>
                           </button>
                         </td>
-                        <td className="py-3 px-4 font-mono text-slate-600">
+                        <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-300">
                           {inf.providerTransactionRef}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-700 tabular-nums">
+                        <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
                           +{formatNgnFromMinor(inf.amountMinor)}
                         </td>
-                        <td className="py-3 px-6 text-right font-mono text-slate-500 whitespace-nowrap">
+                        <td className="py-3 px-6 text-right font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
                           {formatDateTime(inf.confirmedAt ?? inf.createdAt)}
                         </td>
                       </tr>
@@ -1044,16 +1654,32 @@ export function AdminDashboardView({
   }
 
   // =========================================================================
-  // Section 2: Figma p57 / p64 — Manage Users Directory
+  // Section 2: Figma P57 — Manage Users Directory (NO Pay Salary button)
   // =========================================================================
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+          <nav
+            aria-label="Breadcrumb"
+            className="mb-1.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+          >
+            <button
+              type="button"
+              onClick={() => onSelectSection?.('overview')}
+              className="hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              Overview
+            </button>
+            <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+            <span className="font-medium text-slate-800 dark:text-slate-200">
+              Manage Users
+            </span>
+          </nav>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
             Manage Users
           </h1>
-          <p className="mt-1 text-sm text-slate-600">
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
             Inspect customer onboarding status, KYC checks, dedicated salary
             accounts, and confirmed inflows.
           </p>
@@ -1076,7 +1702,7 @@ export function AdminDashboardView({
         </AlertBanner>
       )}
 
-      {/* 3 Directory KPIs (Figma p57) */}
+      {/* 3 IceCard Directory KPIs (Figma P57) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {[
           { label: 'Total Registered Users', value: summary.totalCustomers },
@@ -1086,39 +1712,44 @@ export function AdminDashboardView({
             value: summary.activeSalaryAccounts,
           },
         ].map((metric) => (
-          <Surface key={metric.label} className="p-5">
-            <p className="text-xs font-medium text-slate-500">{metric.label}</p>
+          <IceCard key={metric.label}>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              {metric.label}
+            </p>
             {loading ? (
               <Skeleton className="mt-2 h-7 w-14" />
             ) : (
-              <p className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+              <p className="mt-2 font-mono text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
                 {metric.value}
               </p>
             )}
-          </Surface>
+          </IceCard>
         ))}
       </div>
 
       <Surface className="overflow-hidden">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 p-4 sm:px-6">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 dark:border-[#22344D] p-4 sm:px-6">
           <div className="relative flex-1 max-w-sm">
             <Search
-              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 dark:text-slate-500"
               aria-hidden="true"
             />
             <Input
               aria-label="Search users by name, email, country, or salary account"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setUsersPage(1);
+              }}
               placeholder="Search name, email, country, or NUBAN..."
               className="h-9 pl-9 text-xs"
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Verification Status Filter (Figma p57/p64) */}
+            {/* Verification Status Filter (Figma P57) */}
             <div
-              className="flex items-center gap-1 rounded-lg bg-slate-100 p-1"
+              className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1"
               role="tablist"
               aria-label="Filter by KYC verification status"
             >
@@ -1134,11 +1765,14 @@ export function AdminDashboardView({
                   type="button"
                   role="tab"
                   aria-selected={kycFilter === tab.id}
-                  onClick={() => setKycFilter(tab.id)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  onClick={() => {
+                    setKycFilter(tab.id);
+                    setUsersPage(1);
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
                     kycFilter === tab.id
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {tab.label}
@@ -1148,7 +1782,7 @@ export function AdminDashboardView({
 
             {/* Role Filter */}
             <div
-              className="flex items-center gap-1 rounded-lg bg-slate-100 p-1"
+              className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1"
               role="tablist"
               aria-label="Filter account role"
             >
@@ -1164,11 +1798,14 @@ export function AdminDashboardView({
                   type="button"
                   role="tab"
                   aria-selected={roleFilter === tab.id}
-                  onClick={() => setRoleFilter(tab.id)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  onClick={() => {
+                    setRoleFilter(tab.id);
+                    setUsersPage(1);
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
                     roleFilter === tab.id
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {tab.label}
@@ -1181,7 +1818,7 @@ export function AdminDashboardView({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+              <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/80 dark:bg-[#0B1424] text-xs font-semibold text-slate-600 dark:text-slate-300">
                 <th className="py-3 px-6">Account Holder</th>
                 <th className="py-3 px-4">Country</th>
                 <th className="py-3 px-4">Date Joined</th>
@@ -1192,7 +1829,7 @@ export function AdminDashboardView({
                 <th className="py-3 px-6 text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A] text-xs">
               {loading ? (
                 Array.from({ length: 4 }).map((_, idx) => (
                   <tr key={idx}>
@@ -1201,74 +1838,75 @@ export function AdminDashboardView({
                     </td>
                   </tr>
                 ))
-              ) : filteredDirectory.length === 0 ? (
+              ) : pagedDirectory.length === 0 ? (
                 <tr>
                   <td
                     colSpan={8}
-                    className="py-12 px-6 text-center text-sm text-slate-500"
+                    className="py-12 px-6 text-center text-sm text-slate-500 dark:text-slate-400"
                   >
                     No matching accounts found.
                   </td>
                 </tr>
               ) : (
-                filteredDirectory.map((row) => (
+                pagedDirectory.map((row) => (
                   <tr
                     key={row.id}
-                    className="hover:bg-blue-50/30 transition-colors"
+                    className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D] transition-colors"
                   >
                     <td className="py-3.5 px-6">
-                      <p className="font-semibold text-slate-900">
+                      <p className="font-semibold text-slate-900 dark:text-white">
                         {row.firstName} {row.lastName}
                       </p>
-                      <p className="text-[11px] text-slate-500">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
                         {row.email}
                         {row.role !== 'customer'
                           ? ` · ${formatLabel(row.role)}`
                           : ''}
                       </p>
                     </td>
-                    <td className="py-3.5 px-4 font-mono text-slate-700">
+                    <td className="py-3.5 px-4 font-mono text-slate-700 dark:text-slate-200">
                       {row.countryCode ?? '—'}
                     </td>
-                    <td className="py-3.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                    <td className="py-3.5 px-4 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {formatShortDate(row.createdAt)}
                     </td>
                     <td className="py-3.5 px-4">
                       <p
                         className={`font-semibold ${
                           row.kycOverallStatus === 'APPROVED'
-                            ? 'text-emerald-700'
-                            : 'text-slate-800'
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-slate-800 dark:text-slate-200'
                         }`}
                       >
                         {formatLabel(row.kycOverallStatus)}
                       </p>
-                      <p className="text-[11px] text-slate-500">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
                         {row.kycIdentityType ?? 'ID'}:{' '}
                         {formatLabel(row.kycIdentityStatus)} · Liveness:{' '}
                         {formatLabel(row.kycLivenessStatus)}
                       </p>
                     </td>
                     <td className="py-3.5 px-4">
-                      <p className="font-mono font-medium text-slate-900">
-                        {row.salaryAccountNumber ??
-                          formatLabel(row.salaryAccountStatus)}
+                      <p className="font-mono font-medium text-slate-900 dark:text-white">
+                        {row.salaryAccountNumber
+                          ? maskAccountForDisplay(row.salaryAccountNumber)
+                          : formatLabel(row.salaryAccountStatus)}
                       </p>
                       {row.salaryAccountBankName && (
-                        <p className="text-[11px] text-slate-500">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
                           {row.salaryAccountBankName}
                         </p>
                       )}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
+                    <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
                       {formatNgnFromMinor(row.totalConfirmedInflowsMinor)}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono text-slate-700 tabular-nums">
+                    <td className="py-3.5 px-4 text-right font-mono text-slate-700 dark:text-slate-200 tabular-nums">
                       {row.expectedMonthlySalaryMinor
                         ? formatNgnFromMinor(row.expectedMonthlySalaryMinor)
                         : '—'}
                       {row.paydayDayOfMonth && (
-                        <p className="text-[11px] text-slate-400">
+                        <p className="text-[11px] text-slate-400 dark:text-slate-500">
                           Day {row.paydayDayOfMonth}
                         </p>
                       )}
@@ -1277,7 +1915,7 @@ export function AdminDashboardView({
                       <button
                         type="button"
                         onClick={() => void inspectCustomer(row.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1.5 font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-700 cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-[#263B59] px-2.5 py-1.5 font-semibold text-slate-700 dark:text-slate-200 hover:border-[#2DA9F8] hover:text-[#0F84D4] dark:hover:text-[#55BCFB] cursor-pointer"
                       >
                         <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Inspect</span>
@@ -1289,6 +1927,14 @@ export function AdminDashboardView({
             </tbody>
           </table>
         </div>
+
+        <PaginationBar
+          currentPage={usersPage}
+          totalPages={usersTotalPages}
+          totalItems={filteredDirectory.length}
+          pageSize={PAGE_SIZE}
+          onPageChange={setUsersPage}
+        />
       </Surface>
     </div>
   );

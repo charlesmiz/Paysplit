@@ -58,14 +58,14 @@ export function ForgotPasswordView({
 
   return (
     <AuthShell
-      title="Reset your password"
-      subtitle="Enter the email address associated with your PaySplit account and we will send a one-time reset link."
+      title="Reset Password"
+      subtitle="Enter the email associated with your PaySplit account to receive a one-time reset link."
       onNavigate={onNavigate}
       footer={
         <button
           type="button"
           onClick={() => onNavigate('/login')}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           <span>Back to sign in</span>
@@ -74,15 +74,15 @@ export function ForgotPasswordView({
     >
       {submittedMessage ? (
         <div className="space-y-4">
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
+          <div className="paysplit-ice-card rounded-xl p-4 flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/70">
               <MailCheck className="h-5 w-5" aria-hidden="true" />
             </div>
             <div>
-              <p className="text-sm font-semibold text-slate-900">
+              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Reset instructions sent
               </p>
-              <p className="mt-1 text-sm text-slate-600 leading-relaxed">
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 {submittedMessage}
               </p>
             </div>
@@ -92,7 +92,7 @@ export function ForgotPasswordView({
             className="w-full"
             onClick={() => onNavigate('/login')}
           >
-            Return to sign in
+            Return to Sign In
           </Button>
         </div>
       ) : (
@@ -100,7 +100,7 @@ export function ForgotPasswordView({
           {formError && <AlertBanner tone="error">{formError}</AlertBanner>}
 
           <div>
-            <Label htmlFor="forgot-email">Email address</Label>
+            <Label htmlFor="forgot-email">Email Address</Label>
             <Input
               id="forgot-email"
               name="email"
@@ -122,7 +122,7 @@ export function ForgotPasswordView({
             isLoading={submitting}
             loadingLabel="Sending reset link..."
           >
-            Send password reset link
+            Send Reset Link
           </Button>
         </form>
       )}

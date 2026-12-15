@@ -24,7 +24,10 @@ import type {
   UserRole,
 } from '../../shared/types/domain.ts';
 import { AuthServiceError } from '../auth/auth.service.ts';
-import { computeConfirmedLedgerBalanceMinor } from '../salary-accounts/salary-account.service.ts';
+import {
+  computeConfirmedLedgerBalanceMinor,
+  isSandboxAdminDepositEnabled,
+} from '../salary-accounts/salary-account.service.ts';
 import { getAuthenticatedContextByProfileId } from '../users/users.service.ts';
 
 // Advisory lock key for serializing initial Super Administrator bootstrap across concurrent requests
@@ -702,5 +705,6 @@ export async function getAdminCustomerDetail(
       summary: e.summary,
       createdAt: e.createdAt.toISOString(),
     })),
+    sandboxDepositEnabled: isSandboxAdminDepositEnabled(),
   };
 }

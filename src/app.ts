@@ -14,6 +14,7 @@ import {
 } from './lib/validation/auth.ts';
 import {
   adminReconcileSchema,
+  adminSandboxDepositSchema,
   allocationPreviewSchema,
   createBeneficiarySchema,
   createSplitRuleSchema,
@@ -127,6 +128,7 @@ import {
   getSalaryAccountStatusForCustomer,
   processHePaidWebhook,
   provisionSalaryCollectionAccount,
+  recordAdminSandboxSalaryDeposit,
   refreshSalaryCollectionAccount,
   SalaryAccountServiceError,
 } from './modules/salary-accounts/salary-account.service.ts';
@@ -696,7 +698,8 @@ export function createExpressApp(): Express {
       const parsed = submitNigerianIdentitySchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
-          error: 'Provide a valid 11-digit BVN or NIN (choose one identifier only).',
+          error:
+            'Provide a valid BVN, NIN, Nigerian Passport, or International Passport document image.',
           code: 'VALIDATION_ERROR',
           fieldErrors: extractFieldErrors(parsed.error),
         });
@@ -839,7 +842,8 @@ export function createExpressApp(): Express {
       const parsed = submitLivenessSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
-          error: 'Provide your 11-digit BVN/NIN confirmation and required biometric verification data.',
+          error:
+            'Provide your verified identity confirmation (BVN, NIN, Nigerian Passport, or passport document image) and biometric verification data.',
           code: 'VALIDATION_ERROR',
           fieldErrors: extractFieldErrors(parsed.error),
         });
@@ -1872,6 +1876,60 @@ export function createExpressApp(): Express {
       try {
         const result = await reconcileSalaryAccountsForAdmin(actor, parsed.data);
         res.status(200).json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // Non-production admin sandbox test salary deposit (explicitly simulated; fails closed in production)
+  app.post(
+    '/api/v1/admin/salary-accounts/sandbox-deposit',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = adminSandboxDepositSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review the sandbox test deposit details.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      const actor = {
+        profileId: req.authContext!.profile.id,
+        role: req.authContext!.role,
+      };
+      const rate = await consumeDbRateLimit(
+        `sandbox-deposit-admin:${actor.profileId}`,
+        20,
+        15 * 60_000,
+      );
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Sandbox deposit rate limit exceeded. Please wait before submitting another simulated pay-in.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      const amountMinor =
+        parsed.data.amountMinor ??
+        Math.round((parsed.data.amountNgn ?? 0) * 100);
+
+      try {
+        const result = await recordAdminSandboxSalaryDeposit(actor, {
+          profileId: parsed.data.profileId,
+          amountMinor,
+          reference: parsed.data.reference,
+          payerName: parsed.data.payerName,
+          narration: parsed.data.narration,
+        });
+        res.status(201).json({ data: result });
       } catch (error) {
         handleRouteError(res, error);
       }

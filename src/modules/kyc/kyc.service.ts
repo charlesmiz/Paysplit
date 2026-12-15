@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { desc, eq, or } from 'drizzle-orm';
 import {
   withActorDbContext,
@@ -19,11 +20,18 @@ import { consumeDbRateLimit } from '../../lib/security/rate-limit.ts';
 import {
   redactSensitiveText,
 } from '../../lib/security/redaction.ts';
+import { stripImageDataUriPrefix } from '../../lib/validation/kyc.ts';
+import {
+  isNigeriaCountryCode,
+  normalizeCountryCode,
+} from '../../shared/constants/countries.ts';
 import type {
   AuthenticatedContextDTO,
+  BytidDocumentSandboxOutcome,
   KycAuditEventDTO,
   KycLivenessSessionDTO,
   KycLivenessSessionPollDTO,
+  KycPassportMode,
   KycStatusResponseDTO,
   NigerianIdentityType,
   UserRole,
@@ -218,8 +226,19 @@ async function syncOnboardingProgressForKyc(
     .where(eq(onboardingProgress.profileId, params.profileId));
 }
 
-function assertCustomerEligibleForNigerianKyc(
+function isDocumentInspectionRecord(kyc: {
+  identityType: NigerianIdentityType | null;
+  providerReference: string | null;
+}): boolean {
+  return (
+    kyc.identityType === 'PASSPORT' &&
+    Boolean(kyc.providerReference?.startsWith('doc:'))
+  );
+}
+
+function assertCustomerEligibleForKyc(
   context: AuthenticatedContextDTO,
+  options: { allowInternationalDocumentSandbox?: boolean } = {},
 ): void {
   if (!context.onboarding.emailVerified) {
     throw new KycServiceError(
@@ -228,16 +247,20 @@ function assertCustomerEligibleForNigerianKyc(
       'EMAIL_NOT_VERIFIED',
     );
   }
-  if (!context.onboarding.profileBasicsCompleted) {
+  const canonicalCountry = normalizeCountryCode(context.profile.countryCode);
+  if (!context.onboarding.profileBasicsCompleted || !canonicalCountry) {
     throw new KycServiceError(
-      'Complete Profile Basics (country and mobile phone number) before starting identity verification.',
+      'Complete Profile Basics (select your operating country and mobile phone number) before starting identity verification.',
       400,
       'PROFILE_BASICS_REQUIRED',
     );
   }
-  if (context.profile.countryCode !== 'NG') {
+  if (
+    !options.allowInternationalDocumentSandbox &&
+    !isNigeriaCountryCode(canonicalCountry)
+  ) {
     throw new KycServiceError(
-      'Nigerian BVN/NIN verification is only available for accounts with Nigeria (NG) selected in Profile Basics.',
+      `Your profile operating country is currently set to ${canonicalCountry}. Nigerian BVN, NIN, and Nigerian International Passport registry verification require Nigeria (NG). Update your operating country in Profile Basics or Settings, or use International Passport document inspection in sandbox mode.`,
       400,
       'UNSUPPORTED_KYC_REGION',
     );
@@ -328,10 +351,16 @@ export async function getKycStatusForCustomer(
       name: configStatus.providerName,
       configured: configStatus.configured,
       environment: configStatus.environment,
-      supportedIdentityTypes: ['BVN', 'NIN'],
+      supportedIdentityTypes: configStatus.supportsPassportRegistry
+        ? ['BVN', 'NIN', 'PASSPORT']
+        : ['BVN', 'NIN'],
       faceMatchSupported: configStatus.faceMatchSupported,
       livenessMode: configStatus.livenessMode,
       supportsSandboxSimulation: Boolean(configStatus.supportsSandboxSimulation),
+      supportsPassportRegistry: Boolean(configStatus.supportsPassportRegistry),
+      supportsPassportDocumentSandbox: Boolean(
+        configStatus.supportsPassportDocumentSandbox,
+      ),
     },
     auditEvents,
   };
@@ -352,7 +381,13 @@ export async function startNigerianIdentityVerification(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  assertCustomerEligibleForNigerianKyc(context);
+  const configStatus = provider.getConfigurationStatus();
+  const allowIntlPassport =
+    input.identityType === 'PASSPORT' &&
+    Boolean(configStatus.supportsPassportDocumentSandbox);
+  assertCustomerEligibleForKyc(context, {
+    allowInternationalDocumentSandbox: allowIntlPassport,
+  });
 
   if (context.kyc.overallStatus === 'APPROVED') {
     throw new KycServiceError(
@@ -367,7 +402,7 @@ export async function startNigerianIdentityVerification(
     startResult = await provider.startIdentityVerification({
       profileId: actor.profileId,
       identityType: input.identityType,
-      countryCode: context.profile.countryCode ?? 'NG',
+      countryCode: normalizeCountryCode(context.profile.countryCode) ?? 'NG',
     });
   } catch (error) {
     throw mapProviderErrorToServiceError(error);
@@ -466,7 +501,10 @@ export async function submitNigerianIdentityVerification(
   actor: { profileId: string; role: UserRole },
   input: {
     identityType: NigerianIdentityType;
-    identityNumber: string;
+    identityNumber?: string;
+    passportMode?: KycPassportMode;
+    documentImageBase64?: string;
+    sandboxOutcome?: BytidDocumentSandboxOutcome;
     dateOfBirth?: string;
   },
   provider: KycVerificationProvider = getKycVerificationProvider(),
@@ -492,7 +530,46 @@ export async function submitNigerianIdentityVerification(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  assertCustomerEligibleForNigerianKyc(context);
+
+  const configStatus = provider.getConfigurationStatus();
+  const isProductionRuntime =
+    (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
+
+  if (
+    input.sandboxOutcome &&
+    (isProductionRuntime || !configStatus.supportsSandboxSimulation)
+  ) {
+    throw new KycServiceError(
+      'Sandbox document simulation is strictly forbidden in production or with live provider keys.',
+      403,
+      'SANDBOX_SIMULATION_FORBIDDEN',
+      false,
+    );
+  }
+
+  const resolvedPassportMode: KycPassportMode | undefined =
+    input.identityType === 'PASSPORT'
+      ? (input.passportMode ??
+        (input.documentImageBase64
+          ? 'document_inspection'
+          : 'nigerian_registry'))
+      : undefined;
+  const isDocumentInspection =
+    input.identityType === 'PASSPORT' &&
+    resolvedPassportMode === 'document_inspection';
+
+  if (isDocumentInspection && !configStatus.supportsPassportDocumentSandbox) {
+    throw new KycServiceError(
+      'International passport document inspection is only available in Bytid sandbox mode.',
+      403,
+      'SANDBOX_SIMULATION_FORBIDDEN',
+      false,
+    );
+  }
+
+  assertCustomerEligibleForKyc(context, {
+    allowInternationalDocumentSandbox: isDocumentInspection,
+  });
 
   if (context.kyc.overallStatus === 'APPROVED') {
     throw new KycServiceError(
@@ -502,10 +579,21 @@ export async function submitNigerianIdentityVerification(
     );
   }
 
+  // Derive non-PII continuity token for HMAC Step 1 -> Step 2 integrity check
+  const continuityValue = isDocumentInspection
+    ? (input.identityNumber?.trim() ||
+      `DOC${crypto
+        .createHash('sha256')
+        .update(stripImageDataUriPrefix(input.documentImageBase64 ?? ''))
+        .digest('hex')
+        .slice(0, 24)
+        .toUpperCase()}`)
+    : (input.identityNumber?.trim() ?? '');
+
   // Fail closed if the server-side KYC HMAC secret is missing before invoking provider or persisting Step 1
   const identityNumberHmac = computeKycIdentifierHmac(
     input.identityType,
-    input.identityNumber,
+    continuityValue,
   );
   if (!identityNumberHmac) {
     throw new KycServiceError(
@@ -522,6 +610,9 @@ export async function submitNigerianIdentityVerification(
       profileId: actor.profileId,
       identityType: input.identityType,
       identityNumber: input.identityNumber,
+      passportMode: resolvedPassportMode,
+      documentImageBase64: input.documentImageBase64,
+      sandboxOutcome: input.sandboxOutcome,
       expectedFirstName: context.profile.firstName,
       expectedLastName: context.profile.lastName,
       dateOfBirth: input.dateOfBirth ?? null,
@@ -542,7 +633,7 @@ export async function submitNigerianIdentityVerification(
       typeof existing.identityNumberHmac === 'string' &&
       verifyKycIdentifierHmac(
         input.identityType,
-        input.identityNumber,
+        continuityValue,
         existing.identityNumberHmac,
       ) === true;
 
@@ -675,7 +766,9 @@ export async function submitVerificationChallenge(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  assertCustomerEligibleForNigerianKyc(context);
+  assertCustomerEligibleForKyc(context, {
+    allowInternationalDocumentSandbox: isDocumentInspectionRecord(context.kyc),
+  });
 
   const existing = await withSystemAuthDbContext(async (tx) => {
     const [row] = await tx
@@ -848,7 +941,9 @@ export async function startBiometricLiveness(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  assertCustomerEligibleForNigerianKyc(context);
+  assertCustomerEligibleForKyc(context, {
+    allowInternationalDocumentSandbox: isDocumentInspectionRecord(context.kyc),
+  });
 
   if (context.kyc.identityStatus !== 'APPROVED') {
     throw new KycServiceError(
@@ -995,7 +1090,9 @@ export async function pollBiometricLivenessSession(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  assertCustomerEligibleForNigerianKyc(context);
+  assertCustomerEligibleForKyc(context, {
+    allowInternationalDocumentSandbox: isDocumentInspectionRecord(context.kyc),
+  });
 
   if (typeof provider.getLivenessSessionStatus !== 'function') {
     throw new KycServiceError(
@@ -1166,7 +1263,9 @@ export async function simulateSandboxBiometricLiveness(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  assertCustomerEligibleForNigerianKyc(context);
+  assertCustomerEligibleForKyc(context, {
+    allowInternationalDocumentSandbox: isDocumentInspectionRecord(context.kyc),
+  });
 
   const storedKycRow = await withSystemAuthDbContext(async (tx) => {
     const [row] = await tx
@@ -1290,8 +1389,10 @@ export async function simulateSandboxBiometricLiveness(
 export async function submitBiometricLiveness(
   actor: { profileId: string; role: UserRole },
   input: {
-    identityNumber: string;
+    identityNumber?: string;
     selfieImageBase64?: string;
+    documentImageBase64?: string;
+    sandboxOutcome?: BytidDocumentSandboxOutcome;
     livenessSessionId?: string;
   },
   provider: KycVerificationProvider = getKycVerificationProvider(),
@@ -1317,14 +1418,34 @@ export async function submitBiometricLiveness(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  assertCustomerEligibleForNigerianKyc(context);
+
+  const configStatus = provider.getConfigurationStatus();
+  const isProductionRuntime =
+    (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
+
+  if (
+    input.sandboxOutcome &&
+    (isProductionRuntime || !configStatus.supportsSandboxSimulation)
+  ) {
+    throw new KycServiceError(
+      'Sandbox document simulation is strictly forbidden in production or with live provider keys.',
+      403,
+      'SANDBOX_SIMULATION_FORBIDDEN',
+      false,
+    );
+  }
+
+  const isDocInspectionFlow = isDocumentInspectionRecord(context.kyc);
+  assertCustomerEligibleForKyc(context, {
+    allowInternationalDocumentSandbox: isDocInspectionFlow,
+  });
 
   if (
     context.kyc.identityStatus !== 'APPROVED' ||
     !context.kyc.identityType
   ) {
     throw new KycServiceError(
-      'Identity verification (BVN or NIN) must be approved before submitting biometric liveness and face matching.',
+      'Identity verification must be approved before submitting biometric liveness and face matching.',
       400,
       'IDENTITY_VERIFICATION_REQUIRED',
     );
@@ -1338,8 +1459,7 @@ export async function submitBiometricLiveness(
     );
   }
 
-  // Cryptographically verify that the submitted 11-digit number matches the EXACT Step 1 identifier
-  // via keyed HMAC-SHA256 in constant time (never fall back to last-4 comparison).
+  // Cryptographically verify continuity against Step 1 record
   const storedKycRow = await withSystemAuthDbContext(async (tx) => {
     const [row] = await tx
       .select({
@@ -1362,29 +1482,48 @@ export async function submitBiometricLiveness(
     );
   }
 
-  const hmacMatches = verifyKycIdentifierHmac(
-    context.kyc.identityType,
-    input.identityNumber,
-    storedKycRow.identityNumberHmac,
-  );
-  if (hmacMatches === null) {
-    throw new KycServiceError(
-      'KYC identity continuity secret (KYC_IDENTIFIER_HMAC_SECRET) is not configured on this server.',
-      503,
-      'KYC_HMAC_SECRET_UNCONFIGURED',
-      false,
+  if (isDocInspectionFlow) {
+    if (!input.documentImageBase64?.trim()) {
+      throw new KycServiceError(
+        'Upload your passport biodata page image to match it against your active liveness session.',
+        400,
+        'DOCUMENT_IMAGE_REQUIRED',
+        true,
+      );
+    }
+  } else {
+    if (!input.identityNumber?.trim()) {
+      throw new KycServiceError(
+        `Re-enter your verified ${context.kyc.identityType} (${storedKycRow.identityMaskedValue ?? '****'}) to complete biometric face matching.`,
+        400,
+        'IDENTITY_NUMBER_REQUIRED',
+        true,
+      );
+    }
+
+    const hmacMatches = verifyKycIdentifierHmac(
+      context.kyc.identityType,
+      input.identityNumber,
+      storedKycRow.identityNumberHmac,
     );
-  }
-  if (!hmacMatches) {
-    throw new KycServiceError(
-      `The ${context.kyc.identityType} entered does not match your verified identifier (${storedKycRow.identityMaskedValue ?? '****'}).`,
-      400,
-      'IDENTITY_NUMBER_MISMATCH',
-      true,
-    );
+    if (hmacMatches === null) {
+      throw new KycServiceError(
+        'KYC identity continuity secret (KYC_IDENTIFIER_HMAC_SECRET) is not configured on this server.',
+        503,
+        'KYC_HMAC_SECRET_UNCONFIGURED',
+        false,
+      );
+    }
+    if (!hmacMatches) {
+      throw new KycServiceError(
+        `The ${context.kyc.identityType} entered does not match your verified identifier (${storedKycRow.identityMaskedValue ?? '****'}).`,
+        400,
+        'IDENTITY_NUMBER_MISMATCH',
+        true,
+      );
+    }
   }
 
-  const configStatus = provider.getConfigurationStatus();
   const isHostedLiveness = configStatus.livenessMode === 'hosted_active_liveness';
 
   // -------------------------------------------------------------------------
@@ -1507,6 +1646,13 @@ export async function submitBiometricLiveness(
         profileId: actor.profileId,
         identityType: context.kyc.identityType,
         identityNumber: input.identityNumber,
+        passportMode: isDocInspectionFlow
+          ? 'document_inspection'
+          : context.kyc.identityType === 'PASSPORT'
+            ? 'nigerian_registry'
+            : undefined,
+        documentImageBase64: input.documentImageBase64,
+        sandboxOutcome: input.sandboxOutcome,
         expectedFirstName: context.profile.firstName,
         expectedLastName: context.profile.lastName,
         livenessSessionId: storedSessionId,
@@ -1521,8 +1667,12 @@ export async function submitBiometricLiveness(
       const existing = await ensureKycRowInSystemTx(tx, actor.profileId);
 
       const nextLivenessStatus: VerificationStatus = 'APPROVED';
+      // Defense-in-depth: international passport document inspection is NEVER registry-verified
+      // and must never resolve into tier_1 APPROVED financial eligibility.
       const nextFaceMatchStatus: VerificationStatus =
-        faceMatchResult.faceMatchStatus;
+        isDocInspectionFlow && faceMatchResult.faceMatchStatus === 'APPROVED'
+          ? 'PENDING_REVIEW'
+          : faceMatchResult.faceMatchStatus;
       const nextOverallStatus = computeOverallKycStatus(
         existing.identityStatus,
         nextLivenessStatus,
@@ -1547,7 +1697,10 @@ export async function submitBiometricLiveness(
               : existing.faceMatchVerifiedAt,
           overallStatus: nextOverallStatus,
           status: legacyStatus,
-          tier: nextOverallStatus === 'APPROVED' ? 'tier_1' : 'tier_0',
+          tier:
+            nextOverallStatus === 'APPROVED' && !isDocInspectionFlow
+              ? 'tier_1'
+              : 'tier_0',
           failureCode: faceMatchResult.failureCode ?? null,
           rejectionReason: faceMatchResult.rejectionReason ?? null,
           reviewedAt:

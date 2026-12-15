@@ -235,6 +235,8 @@ export class DojahKycProvider implements KycVerificationProvider {
       missingEnvVars,
       faceMatchSupported: true,
       livenessMode: 'passive_image_pad',
+      supportsPassportRegistry: false,
+      supportsPassportDocumentSandbox: false,
     };
   }
 
@@ -393,14 +395,23 @@ export class DojahKycProvider implements KycVerificationProvider {
     input: VerifyIdentityInput,
   ): Promise<IdentityVerificationResult> {
     const creds = this.assertConfigured();
-    const maskedIdentifier = maskIdentityNumber(input.identityNumber);
+    if (input.identityType === 'PASSPORT' || !input.identityNumber) {
+      throw new KycProviderError(
+        'Dojah adapter supports Nigerian BVN and NIN verification only. Configure Bytid for passport workflows.',
+        'INVALID_IDENTITY_DETAILS',
+        400,
+        false,
+      );
+    }
+    const identityNumber = input.identityNumber;
+    const maskedIdentifier = maskIdentityNumber(identityNumber);
 
     let endpoint: string;
     if (input.identityType === 'BVN') {
       // Dojah no longer sells BVN Basic/Advance to new direct-API customers;
       // use the supported BVN Validate endpoint (GET /api/v1/kyc/bvn) which validates
       // supplied name fields without pulling raw full BVN PII.
-      const params = new URLSearchParams({ bvn: input.identityNumber });
+      const params = new URLSearchParams({ bvn: identityNumber });
       if (input.expectedFirstName.trim()) {
         params.set('first_name', input.expectedFirstName.trim());
       }
@@ -409,7 +420,7 @@ export class DojahKycProvider implements KycVerificationProvider {
       }
       endpoint = `/api/v1/kyc/bvn?${params.toString()}`;
     } else {
-      endpoint = `/api/v1/kyc/nin?nin=${encodeURIComponent(input.identityNumber)}`;
+      endpoint = `/api/v1/kyc/nin?nin=${encodeURIComponent(identityNumber)}`;
     }
 
     const { status, data, requestId } = await this.requestDojahJson(endpoint, {
@@ -934,6 +945,14 @@ export class DojahKycProvider implements KycVerificationProvider {
     input: VerifyFaceMatchInput,
   ): Promise<FaceMatchVerificationResult> {
     this.assertConfigured();
+    if (input.identityType === 'PASSPORT' || !input.identityNumber) {
+      throw new KycProviderError(
+        'Dojah adapter supports Nigerian BVN and NIN face matching only.',
+        'INVALID_IDENTITY_DETAILS',
+        400,
+        false,
+      );
+    }
     if (!input.selfieImageBase64) {
       throw new KycProviderError(
         'A captured selfie image is required for Dojah biometric face matching.',
@@ -942,8 +961,9 @@ export class DojahKycProvider implements KycVerificationProvider {
         false,
       );
     }
+    const identityNumber = input.identityNumber;
     const cleanBase64 = stripImageDataUriPrefix(input.selfieImageBase64);
-    const maskedIdentifier = maskIdentityNumber(input.identityNumber);
+    const maskedIdentifier = maskIdentityNumber(identityNumber);
 
     const endpoint =
       input.identityType === 'BVN'
@@ -953,12 +973,12 @@ export class DojahKycProvider implements KycVerificationProvider {
     const payload: Record<string, unknown> =
       input.identityType === 'BVN'
         ? {
-            bvn: input.identityNumber,
+            bvn: identityNumber,
             selfie_image: cleanBase64,
             threshold: DOJAH_FACE_MATCH_THRESHOLD,
           }
         : {
-            nin: input.identityNumber,
+            nin: identityNumber,
             selfie_image: cleanBase64,
             threshold: DOJAH_FACE_MATCH_THRESHOLD,
           };

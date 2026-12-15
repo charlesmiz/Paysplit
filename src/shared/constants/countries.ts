@@ -78,10 +78,54 @@ export const SUPPORTED_COUNTRIES: readonly CountryOption[] = [
   },
 ] as const;
 
-export function getCountryByCode(code: string): CountryOption | undefined {
-  return SUPPORTED_COUNTRIES.find(
-    (country) => country.code === code.toUpperCase(),
-  );
+const COUNTRY_ALIASES: Record<string, string> = {
+  NG: 'NG',
+  NGA: 'NG',
+  NIGERIA: 'NG',
+  GH: 'GH',
+  GHA: 'GH',
+  GHANA: 'GH',
+  KE: 'KE',
+  KEN: 'KE',
+  KENYA: 'KE',
+  ZA: 'ZA',
+  ZAF: 'ZA',
+  'SOUTH AFRICA': 'ZA',
+  GB: 'GB',
+  GBR: 'GB',
+  UK: 'GB',
+  'UNITED KINGDOM': 'GB',
+  US: 'US',
+  USA: 'US',
+  'UNITED STATES': 'US',
+  'UNITED STATES OF AMERICA': 'US',
+};
+
+/**
+ * Normalizes a stored or submitted country value into its canonical ISO-3166-1 alpha-2
+ * code (`NG`, `GH`, `KE`, `ZA`, `GB`, `US`). Never infers country from phone numbers.
+ */
+export function normalizeCountryCode(
+  rawCode: string | null | undefined,
+): string | null {
+  if (!rawCode) return null;
+  const cleaned = rawCode.trim().replace(/\s+/g, ' ').toUpperCase();
+  if (!cleaned) return null;
+  return COUNTRY_ALIASES[cleaned] ?? null;
+}
+
+export function isNigeriaCountryCode(
+  rawCode: string | null | undefined,
+): boolean {
+  return normalizeCountryCode(rawCode) === 'NG';
+}
+
+export function getCountryByCode(
+  code: string | null | undefined,
+): CountryOption | undefined {
+  const canonical = normalizeCountryCode(code);
+  if (!canonical) return undefined;
+  return SUPPORTED_COUNTRIES.find((country) => country.code === canonical);
 }
 
 /**

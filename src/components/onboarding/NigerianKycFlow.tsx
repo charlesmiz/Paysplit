@@ -21,9 +21,15 @@ import {
   submitChallengeSchema,
   submitNigerianIdentitySchema,
 } from '../../lib/validation/kyc.ts';
+import {
+  isNigeriaCountryCode,
+  normalizeCountryCode,
+} from '../../shared/constants/countries.ts';
 import type {
+  BytidDocumentSandboxOutcome,
   KycLivenessSessionDTO,
   KycLivenessSessionPollDTO,
+  KycPassportMode,
   KycStatusResponseDTO,
   NigerianIdentityType,
   VerificationStatus,
@@ -60,25 +66,68 @@ function formatVerificationStatus(status: VerificationStatus): string {
 function statusToneClass(status: VerificationStatus): string {
   switch (status) {
     case 'APPROVED':
-      return 'text-emerald-700';
+      return 'text-emerald-700 dark:text-emerald-300';
     case 'PENDING_REVIEW':
     case 'ACTION_REQUIRED':
     case 'IN_PROGRESS':
-      return 'text-blue-700';
+      return 'text-blue-700 dark:text-sky-300';
     case 'REJECTED':
     case 'REVERIFICATION_REQUIRED':
-      return 'text-red-700';
+      return 'text-red-700 dark:text-red-300';
     default:
-      return 'text-slate-600';
+      return 'text-slate-600 dark:text-slate-400';
   }
 }
 
+const SANDBOX_DOCUMENT_OUTCOMES: Array<{
+  value: BytidDocumentSandboxOutcome;
+  label: string;
+}> = [
+  { value: 'verified', label: 'verified (document checks pass)' },
+  { value: 'unreadable', label: 'unreadable (blurry/unreadable image)' },
+  { value: 'expired', label: 'expired (expired passport)' },
+  { value: 'tampered', label: 'tampered (suspected alteration)' },
+  { value: 'not_in_registry', label: 'not_in_registry' },
+  { value: 'other_person', label: 'other_person (holder mismatch)' },
+  { value: 'face_mismatch', label: 'face_mismatch (photo mismatch)' },
+];
+
+// Minimal valid PNG payload used strictly in sandbox mode when testing Bytid sandbox_outcome
+const SANDBOX_PLACEHOLDER_DOC_BASE64 =
+  'data:image/png;base64,' +
+  'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADklEQVQI12P4//8/AwAI/AL+X2z4AAAAAElFTkSuQmCC'.padEnd(
+    140,
+    'A',
+  );
+
 export function NigerianKycFlow({
   onNavigate,
+  embedded = false,
+  onOpenSalaryAccount,
+  onEditProfileBasics,
 }: {
   onNavigate: (path: string) => void;
+  embedded?: boolean;
+  onOpenSalaryAccount?: () => void;
+  onEditProfileBasics?: () => void;
 }) {
   const { authContext, setAuthContext } = useAuth();
+  const [showApprovedModal, setShowApprovedModal] = React.useState(false);
+  const prevOverallRef = React.useRef<VerificationStatus | null>(
+    authContext?.kyc.overallStatus ?? null,
+  );
+
+  React.useEffect(() => {
+    const current = authContext?.kyc.overallStatus ?? null;
+    if (
+      prevOverallRef.current &&
+      prevOverallRef.current !== 'APPROVED' &&
+      current === 'APPROVED'
+    ) {
+      setShowApprovedModal(true);
+    }
+    prevOverallRef.current = current;
+  }, [authContext?.kyc.overallStatus]);
   const [statusData, setStatusData] =
     React.useState<KycStatusResponseDTO | null>(null);
   const [loadingStatus, setLoadingStatus] = React.useState(true);
@@ -88,11 +137,23 @@ export function NigerianKycFlow({
     message: string;
   } | null>(null);
 
-  // Step 1 & 2: Identity form state (BVN or NIN — never both)
+  // Step 1 & 2: Identity form state (BVN, NIN, Nigerian Passport, or Intl Passport Document Inspection)
   const [identityType, setIdentityType] = React.useState<NigerianIdentityType>(
     authContext?.kyc.identityType ?? 'BVN',
   );
+  const [passportMode, setPassportMode] = React.useState<KycPassportMode>(
+    authContext?.kyc.providerReference?.startsWith('doc:')
+      ? 'document_inspection'
+      : 'nigerian_registry',
+  );
   const [identityNumber, setIdentityNumber] = React.useState('');
+  const [documentImageBase64, setDocumentImageBase64] = React.useState('');
+  const [documentFileName, setDocumentFileName] = React.useState<string | null>(
+    null,
+  );
+  const [sandboxOutcome, setSandboxOutcome] = React.useState<
+    BytidDocumentSandboxOutcome | ''
+  >('');
   const [identityFieldErrors, setIdentityFieldErrors] = React.useState<
     Record<string, string[]>
   >({});
@@ -108,6 +169,7 @@ export function NigerianKycFlow({
   // Step 5: Biometric Liveness & Government Photo Face Match state
   // Held strictly in ephemeral React memory during the active tab session (never persisted to storage/URL)
   const ephemeralIdentityRef = React.useRef<string>('');
+  const ephemeralDocumentRef = React.useRef<string>('');
   const [confirmIdentityNumber, setConfirmIdentityNumber] = React.useState('');
   const [confirmIdentityError, setConfirmIdentityError] = React.useState<
     string | null
@@ -157,6 +219,7 @@ export function NigerianKycFlow({
   React.useEffect(() => {
     return () => {
       ephemeralIdentityRef.current = '';
+      ephemeralDocumentRef.current = '';
       stopCameraTracks();
     };
   }, [stopCameraTracks]);
@@ -168,6 +231,13 @@ export function NigerianKycFlow({
       setStatusData(response.data);
       if (response.data.kyc.identityType) {
         setIdentityType(response.data.kyc.identityType);
+        if (response.data.kyc.identityType === 'PASSPORT') {
+          setPassportMode(
+            response.data.kyc.providerReference?.startsWith('doc:')
+              ? 'document_inspection'
+              : 'nigerian_registry',
+          );
+        }
       }
     } catch (err) {
       setProviderBanner({
@@ -239,9 +309,43 @@ export function NigerianKycFlow({
     }
   }, [loadKycStatus, setAuthContext]);
 
+  const canonicalCountry = normalizeCountryCode(
+    authContext?.profile.countryCode ?? null,
+  );
+  const isNigeriaProfile = isNigeriaCountryCode(canonicalCountry);
+  const supportsPassportDocumentSandbox = Boolean(
+    statusData?.provider.supportsPassportDocumentSandbox,
+  );
+
+  // Auto-select international document inspection for non-NG profiles when Bytid sandbox supports it
+  React.useEffect(() => {
+    if (
+      !authContext ||
+      loadingStatus ||
+      !canonicalCountry ||
+      isNigeriaProfile ||
+      !supportsPassportDocumentSandbox ||
+      authContext.kyc.identityStatus === 'APPROVED'
+    ) {
+      return;
+    }
+    if (!(identityType === 'PASSPORT' && passportMode === 'document_inspection')) {
+      setIdentityType('PASSPORT');
+      setPassportMode('document_inspection');
+    }
+  }, [
+    authContext,
+    canonicalCountry,
+    identityType,
+    isNigeriaProfile,
+    loadingStatus,
+    passportMode,
+    supportsPassportDocumentSandbox,
+  ]);
+
   // Detect hosted liveness redirect return (?liveness_return=1 or ?liveness_session_id=...) and poll safely
   React.useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !authContext) return;
     const params = new URLSearchParams(window.location.search);
     const returned =
       params.get('liveness_return') === '1' ||
@@ -250,6 +354,15 @@ export function NigerianKycFlow({
 
     // Clean redirect query parameters from browser URL
     window.history.replaceState({}, '', window.location.pathname);
+
+    // Prevent URL manipulation from triggering polling before Step 1 passes or after KYC is already approved
+    if (
+      authContext.kyc.identityStatus !== 'APPROVED' ||
+      authContext.kyc.overallStatus === 'APPROVED' ||
+      !authContext.kyc.livenessProviderReference
+    ) {
+      return;
+    }
 
     let cancelled = false;
     let attempts = 0;
@@ -276,7 +389,10 @@ export function NigerianKycFlow({
     return () => {
       cancelled = true;
     };
-  }, [pollHostedLivenessOnce]);
+  }, [
+    authContext,
+    pollHostedLivenessOnce,
+  ]);
 
   if (!authContext) return null;
 
@@ -292,34 +408,48 @@ export function NigerianKycFlow({
   const providerEnvironment = statusData?.provider.environment ?? 'sandbox';
   const isHostedActiveLiveness =
     statusData?.provider.livenessMode === 'hosted_active_liveness';
+  const supportsSandboxSimulation = Boolean(
+    statusData?.provider.supportsSandboxSimulation,
+  );
+  const supportsPassportRegistry = Boolean(
+    statusData?.provider.supportsPassportRegistry,
+  );
+  const isDocumentInspectionStep1 =
+    identityType === 'PASSPORT' && passportMode === 'document_inspection';
+  const isDocumentInspectionKyc =
+    kyc.identityType === 'PASSPORT' &&
+    Boolean(kyc.providerReference?.startsWith('doc:'));
 
-  // Non-Nigeria region guard for Batch 2A
-  if (profile.countryCode && profile.countryCode !== 'NG') {
+  // Missing country code recovery guard
+  if (!canonicalCountry) {
     return (
       <Surface className="p-6 sm:p-8 space-y-5">
         <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300">
             <ShieldAlert className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h2 className="font-display text-lg font-bold text-slate-900">
-              Nigerian KYC Active · International KYC Upcoming
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              Set Your Operating Country First
             </h2>
-            <p className="mt-1 text-sm text-slate-600 leading-relaxed">
-              Your profile country is currently set to{' '}
-              <span className="font-mono font-semibold">
-                {profile.countryCode}
-              </span>
-              . Batch 2A enables Nigerian BVN/NIN identity verification and
-              biometric liveness for Nigeria (NG) accounts.
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              Your profile does not have an operating country saved yet. Select
+              your operating country (for example Nigeria — NG) and mobile phone
+              number before starting identity verification.
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap gap-3 pt-3 border-t border-slate-200">
-          <Button variant="outline" onClick={() => onNavigate('/settings')}>
-            Update country in Settings
-          </Button>
-          <Button onClick={() => onNavigate('/dashboard')}>
+        <div className="flex flex-wrap gap-3 pt-3 border-t border-slate-200 dark:border-[#22344D]">
+          {onEditProfileBasics ? (
+            <Button onClick={onEditProfileBasics}>
+              Update country in Profile Basics
+            </Button>
+          ) : (
+            <Button onClick={() => onNavigate('/settings')}>
+              Update country in Settings
+            </Button>
+          )}
+          <Button variant="outline" onClick={() => onNavigate('/dashboard')}>
             Return to Dashboard
           </Button>
         </div>
@@ -327,15 +457,103 @@ export function NigerianKycFlow({
     );
   }
 
+  // Non-Nigeria region guard when international passport sandbox document inspection is unavailable
+  if (!isNigeriaProfile && !supportsPassportDocumentSandbox) {
+    return (
+      <Surface className="p-6 sm:p-8 space-y-5">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300">
+            <ShieldAlert className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <div>
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              Nigerian Registry KYC Active · International KYC Restricted
+            </h2>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              Your profile operating country is currently set to{' '}
+              <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                {canonicalCountry}
+              </span>
+              . Nigerian BVN, NIN, and Nigerian International Passport registry
+              verification require Nigeria (NG).
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-3 pt-3 border-t border-slate-200 dark:border-[#22344D]">
+          {onEditProfileBasics ? (
+            <Button onClick={onEditProfileBasics}>
+              Update country in Profile Basics
+            </Button>
+          ) : (
+            <Button onClick={() => onNavigate('/settings')}>
+              Update country in Settings
+            </Button>
+          )}
+          <Button variant="outline" onClick={() => onNavigate('/dashboard')}>
+            Return to Dashboard
+          </Button>
+        </div>
+      </Surface>
+    );
+  }
+
+  const handlePassportFileSelect = (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!/^image\/(jpeg|png|webp)$/i.test(file.type)) {
+      setIdentityFieldErrors({
+        documentImageBase64: ['Select a JPEG, PNG, or WebP passport photo.'],
+      });
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setIdentityFieldErrors({
+        documentImageBase64: ['Passport image must be 8 MB or smaller.'],
+      });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setDocumentImageBase64(reader.result);
+        setDocumentFileName(file.name);
+        setIdentityFieldErrors((prev) => {
+          const next = { ...prev };
+          delete next['documentImageBase64'];
+          return next;
+        });
+        setConfirmIdentityError(null);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleSubmitIdentity = async (e: React.FormEvent) => {
     e.preventDefault();
     setProviderBanner(null);
     setIdentityFieldErrors({});
 
-    const parsed = submitNigerianIdentitySchema.safeParse({
-      identityType,
-      identityNumber,
-    });
+    const rawPayload = isDocumentInspectionStep1
+      ? {
+          identityType: 'PASSPORT' as const,
+          passportMode: 'document_inspection' as const,
+          documentImageBase64,
+          ...(identityNumber.trim() ? { identityNumber: identityNumber.trim() } : {}),
+          ...(supportsSandboxSimulation && sandboxOutcome
+            ? { sandboxOutcome }
+            : {}),
+        }
+      : {
+          identityType,
+          ...(identityType === 'PASSPORT'
+            ? { passportMode: 'nigerian_registry' as const }
+            : {}),
+          identityNumber,
+        };
+
+    const parsed = submitNigerianIdentitySchema.safeParse(rawPayload);
 
     if (!parsed.success) {
       setIdentityFieldErrors(extractFieldErrors(parsed.error));
@@ -345,14 +563,22 @@ export function NigerianKycFlow({
     setSubmittingIdentity(true);
     try {
       const response = await kycApi.verifyIdentity(parsed.data);
-      // Immediately clear form input; hold in ephemeral memory ref ONLY if approved so Step 2
-      // can execute Dojah BVN/NIN selfie face matching without ever persisting raw BVN/NIN in DB
+      // Immediately clear form inputs; hold in ephemeral memory ref ONLY if approved for Step 2/3
       setIdentityNumber('');
       if (response.data.kyc.identityStatus === 'APPROVED') {
-        ephemeralIdentityRef.current = parsed.data.identityNumber;
+        if (isDocumentInspectionStep1) {
+          ephemeralDocumentRef.current = documentImageBase64;
+          ephemeralIdentityRef.current = '';
+        } else {
+          ephemeralIdentityRef.current = parsed.data.identityNumber ?? '';
+          ephemeralDocumentRef.current = '';
+        }
       } else {
         ephemeralIdentityRef.current = '';
+        ephemeralDocumentRef.current = '';
       }
+      setDocumentImageBase64('');
+      setDocumentFileName(null);
       setAuthContext(response.data);
       await loadKycStatus();
 
@@ -360,10 +586,14 @@ export function NigerianKycFlow({
       if (nextIdentityStatus === 'APPROVED') {
         setProviderBanner({
           tone: 'success',
-          title: `${parsed.data.identityType} validated`,
-          message: isHostedActiveLiveness
-            ? 'Your identity check succeeded. Launch active liveness verification below to proceed to government-photo face matching.'
-            : 'Your identity check succeeded. Complete the live selfie capture below for anti-spoof liveness and government-photo face matching.',
+          title: isDocumentInspectionStep1
+            ? 'Passport document inspection passed (not registry-verified)'
+            : `${parsed.data.identityType === 'PASSPORT' ? 'Nigerian Passport' : parsed.data.identityType} validated`,
+          message: isDocumentInspectionStep1
+            ? 'Visual document inspection passed. Complete hosted active liveness below to match your face to the passport photo (note: document inspection routes to compliance review and does not perform global registry lookup).'
+            : isHostedActiveLiveness
+              ? 'Your identity check succeeded. Launch active liveness verification below to proceed to government-photo face matching.'
+              : 'Your identity check succeeded. Complete the live selfie capture below for anti-spoof liveness and government-photo face matching.',
         });
       } else if (nextIdentityStatus === 'PENDING_REVIEW') {
         setProviderBanner({
@@ -382,10 +612,10 @@ export function NigerianKycFlow({
       } else if (nextIdentityStatus === 'REJECTED') {
         setProviderBanner({
           tone: 'error',
-          title: `${parsed.data.identityType} could not be verified`,
+          title: `${parsed.data.identityType === 'PASSPORT' ? 'Passport' : parsed.data.identityType} could not be verified`,
           message:
             response.data.kyc.rejectionReason ??
-            'Please check your 11-digit number and try again.',
+            'Please check your details and try again.',
         });
       }
     } catch (err) {
@@ -628,33 +858,85 @@ export function NigerianKycFlow({
     setProviderBanner(null);
     setConfirmIdentityError(null);
 
-    const candidateNumber = (
-      ephemeralIdentityRef.current || confirmIdentityNumber
-    )
-      .replace(/\D/g, '')
-      .trim();
+    const sessionIdToSubmit =
+      hostedPoll?.sessionId ??
+      hostedSession?.sessionId ??
+      kyc.livenessProviderReference ??
+      undefined;
 
-    if (!/^\d{11}$/.test(candidateNumber)) {
-      setConfirmIdentityError(
-        `Re-enter your 11-digit ${kyc.identityType ?? 'BVN/NIN'} (${kyc.identityMaskedValue ?? '*******'}) so ${providerDisplayName} can compare your completed liveness session against your official ID photo.`,
-      );
-      return;
+    let payload: {
+      identityNumber?: string;
+      documentImageBase64?: string;
+      sandboxOutcome?: BytidDocumentSandboxOutcome;
+      livenessSessionId?: string;
+    };
+
+    if (isDocumentInspectionKyc) {
+      const candidateDoc = (
+        ephemeralDocumentRef.current || documentImageBase64
+      ).trim();
+      if (!candidateDoc) {
+        setConfirmIdentityError(
+          'Re-upload your passport biodata page image (or select the sandbox sample image) to match against your active liveness session.',
+        );
+        return;
+      }
+      payload = {
+        documentImageBase64: candidateDoc,
+        ...(supportsSandboxSimulation && sandboxOutcome
+          ? { sandboxOutcome }
+          : {}),
+        livenessSessionId: sessionIdToSubmit,
+      };
+    } else if (kyc.identityType === 'PASSPORT') {
+      const candidatePassport = (
+        ephemeralIdentityRef.current || confirmIdentityNumber
+      )
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .toUpperCase()
+        .trim();
+      if (!/^[A-Z]\d{8}$/.test(candidatePassport)) {
+        setConfirmIdentityError(
+          `Re-enter your Nigerian passport number (${kyc.identityMaskedValue ?? 'A****'}) — 1 letter + 8 digits — so ${providerDisplayName} can match your active liveness session against your official passport photo.`,
+        );
+        return;
+      }
+      payload = {
+        identityNumber: candidatePassport,
+        livenessSessionId: sessionIdToSubmit,
+      };
+    } else {
+      const candidateNumber = (
+        ephemeralIdentityRef.current || confirmIdentityNumber
+      )
+        .replace(/\D/g, '')
+        .trim();
+
+      if (!/^\d{11}$/.test(candidateNumber)) {
+        setConfirmIdentityError(
+          `Re-enter your 11-digit ${kyc.identityType ?? 'BVN/NIN'} (${kyc.identityMaskedValue ?? '*******'}) so ${providerDisplayName} can compare your completed liveness session against your official ID photo.`,
+        );
+        return;
+      }
+      payload = {
+        identityNumber: candidateNumber,
+        livenessSessionId: sessionIdToSubmit,
+      };
     }
 
     setSubmittingLiveness(true);
     try {
-      const response = await kycApi.submitLiveness({
-        identityNumber: candidateNumber,
-        livenessSessionId:
-          hostedPoll?.sessionId ??
-          hostedSession?.sessionId ??
-          kyc.livenessProviderReference ??
-          undefined,
-      });
+      const response = await kycApi.submitLiveness(payload);
 
       setConfirmIdentityNumber('');
-      if (response.data.kyc.overallStatus === 'APPROVED') {
+      setDocumentImageBase64('');
+      setDocumentFileName(null);
+      if (
+        response.data.kyc.overallStatus === 'APPROVED' ||
+        response.data.kyc.overallStatus === 'PENDING_REVIEW'
+      ) {
         ephemeralIdentityRef.current = '';
+        ephemeralDocumentRef.current = '';
       }
       setAuthContext(response.data);
       await loadKycStatus();
@@ -669,17 +951,24 @@ export function NigerianKycFlow({
       } else if (response.data.kyc.faceMatchStatus === 'PENDING_REVIEW') {
         setProviderBanner({
           tone: 'info',
-          title: 'Face match submitted for review',
+          title:
+            response.data.kyc.failureCode ===
+            'DOCUMENT_INSPECTION_ONLY_NOT_REGISTRY_VERIFIED'
+              ? 'Passport document & liveness checks submitted for compliance review'
+              : 'Face match submitted for review',
           message:
-            'Your active liveness session was matched and flagged for secondary review.',
+            response.data.kyc.failureCode ===
+            'DOCUMENT_INSPECTION_ONLY_NOT_REGISTRY_VERIFIED'
+              ? 'International passport document inspection does not perform global government registry lookup. Your submission is in compliance review and NGN salary account provisioning remains locked.'
+              : 'Your active liveness session was matched and flagged for secondary review.',
         });
       } else if (response.data.kyc.faceMatchStatus === 'REJECTED') {
         setProviderBanner({
           tone: 'error',
-          title: 'Government photo face match did not pass',
+          title: 'Photo face match did not pass',
           message:
             response.data.kyc.rejectionReason ??
-            'Your live biometric session did not match the official photograph on file for this identity number.',
+            'Your live biometric session did not match the official photograph on file for this identity document.',
         });
       }
     } catch (err) {
@@ -836,37 +1125,113 @@ export function NigerianKycFlow({
   const isPendingReview = kyc.overallStatus === 'PENDING_REVIEW';
   const needsChallenge =
     kyc.identityStatus === 'ACTION_REQUIRED' && kyc.challengeRequired;
-  const needsIdentityReentryForFaceMatch =
-    identityApproved && !ephemeralIdentityRef.current;
+  const needsIdentityReentryForFaceMatch = isDocumentInspectionKyc
+    ? identityApproved && !ephemeralDocumentRef.current
+    : identityApproved && !ephemeralIdentityRef.current;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-      <Surface className="lg:col-span-2 p-6 sm:p-8 space-y-6">
+    <div
+      className={
+        embedded
+          ? 'space-y-6'
+          : 'grid grid-cols-1 lg:grid-cols-3 gap-6 items-start'
+      }
+    >
+      {/* Figma P16/P17: Celebratory Identity Approved Modal (strictly gated on APPROVED) */}
+      {overallApproved && showApprovedModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#030914]/65 p-4 backdrop-blur-md"
+          onClick={() => setShowApprovedModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Identity Approved"
+            className="w-full max-w-[440px] overflow-hidden rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="paysplit-sunburst px-6 pt-9 pb-6 text-center">
+              <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-br from-[#0F172A] via-[#134E8E] to-[#2DA9F8] shadow-lg shadow-[#2DA9F8]/25">
+                <CheckCircle2
+                  className="h-8 w-8 text-white"
+                  aria-hidden="true"
+                />
+              </div>
+              <h2 className="mt-5 font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                Identity Approved
+              </h2>
+              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                Your Nigerian {kyc.identityType ?? 'ID'} (
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                  {kyc.identityMaskedValue ?? 'Verified'}
+                </span>
+                ) and biometric liveness check have been authenticated by{' '}
+                {providerDisplayName}.
+              </p>
+            </div>
+            <div className="px-6 pb-6 space-y-3">
+              <Button
+                className="w-full"
+                onClick={() => {
+                  setShowApprovedModal(false);
+                  onNavigate('/setup');
+                }}
+              >
+                <span>Continue to Setup Checklist</span>
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </Button>
+              {onOpenSalaryAccount && (
+                <Button
+                  variant="outline"
+                  className="w-full"
+                  onClick={() => {
+                    setShowApprovedModal(false);
+                    onOpenSalaryAccount();
+                  }}
+                >
+                  Provision Dedicated Salary Account
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div
+        className={
+          embedded
+            ? 'space-y-6'
+            : 'lg:col-span-2 rounded-2xl border border-[#E5ECF3] dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] p-6 sm:p-8 space-y-6'
+        }
+      >
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 pb-5 border-b border-slate-200">
+        <div className="flex items-start justify-between gap-4 pb-5 border-b border-slate-100 dark:border-[#1E304A]">
           <div className="flex items-start gap-3.5">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#EDF6FF] dark:bg-[#132944] text-[#1897EB] dark:text-[#55BCFB]">
               {overallApproved ? (
-                <CheckCircle2 className="h-5 w-5 text-emerald-600" aria-hidden="true" />
+                <CheckCircle2
+                  className="h-5 w-5 text-emerald-600 dark:text-emerald-400"
+                  aria-hidden="true"
+                />
               ) : (
                 <ShieldCheck className="h-5 w-5" aria-hidden="true" />
               )}
             </div>
             <div>
-              <p className="text-xs font-medium text-blue-700">
+              <p className="text-xs font-medium text-[#0F84D4] dark:text-[#55BCFB]">
                 Nigeria Identity Verification · {providerDisplayName}{' '}
                 {providerEnvironment === 'sandbox' ? 'Sandbox' : 'Live'}
               </p>
-              <h2 className="mt-0.5 font-display text-lg sm:text-xl font-bold text-slate-900">
+              <h2 className="mt-0.5 font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
                 {overallApproved
                   ? 'Identity Approved'
                   : identityApproved
                     ? isHostedActiveLiveness
-                      ? 'Step 4: Active Liveness & Face Match'
-                      : 'Step 4: Biometric Liveness & Face Match'
+                      ? 'Biometric Liveness & Face Match'
+                      : 'Biometric Liveness & Face Match'
                     : needsChallenge
                       ? 'Confirm Verification Challenge'
-                      : 'Step 3: Select & Verify Identity'}
+                      : 'Select Verification Region & Identity'}
               </h2>
             </div>
           </div>
@@ -931,14 +1296,14 @@ export function NigerianKycFlow({
         {/* OVERALL APPROVED STATE */}
         {overallApproved ? (
           <div className="space-y-6">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-6 space-y-3">
-              <div className="flex items-center gap-2.5 text-emerald-800">
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/40 p-6 space-y-3">
+              <div className="flex items-center gap-2.5 text-emerald-800 dark:text-emerald-300">
                 <CheckCircle2 className="h-5 w-5 shrink-0" aria-hidden="true" />
                 <p className="font-display text-base font-bold">
                   Identity and biometric liveness verified
                 </p>
               </div>
-              <p className="text-sm text-emerald-950/90 leading-relaxed">
+              <p className="text-sm text-emerald-950/90 dark:text-emerald-100/90 leading-relaxed">
                 Both your Nigerian{' '}
                 <span className="font-semibold">
                   {kyc.identityType ?? 'Identity'}
@@ -951,40 +1316,49 @@ export function NigerianKycFlow({
                 KYC tier is now{' '}
                 <span className="font-mono font-semibold">{kyc.tier}</span>.
               </p>
-              <p className="text-xs text-emerald-900/80">
+              <p className="text-xs text-emerald-900/80 dark:text-emerald-200/80">
                 Dedicated salary collection account provisioning is the next
                 prerequisite before financial split execution becomes active.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
-              <p className="text-xs text-slate-500 font-mono tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-[#1E304A]">
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                 Salary account status:{' '}
                 {salaryAccount.status.replace(/_/g, ' ')} ({salaryAccount.currency})
               </p>
-              <Button onClick={() => onNavigate('/dashboard')}>
-                <span>Continue to Dashboard</span>
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Button>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Button variant="outline" onClick={() => onNavigate('/dashboard')}>
+                  Go to Dashboard
+                </Button>
+                <Button onClick={() => onNavigate('/setup')}>
+                  <span>Continue to Setup Checklist</span>
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              </div>
             </div>
           </div>
         ) : isPendingReview ? (
           /* PENDING REVIEW STATE */
           <div className="space-y-5">
-            <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-6 space-y-3">
-              <div className="flex items-center gap-2.5 text-blue-900">
+            <div className="rounded-xl border border-blue-200 dark:border-sky-800/70 bg-blue-50/50 dark:bg-sky-950/40 p-6 space-y-3">
+              <div className="flex items-center gap-2.5 text-blue-900 dark:text-sky-200">
                 <Clock className="h-5 w-5 shrink-0" aria-hidden="true" />
                 <p className="font-display text-base font-bold">
-                  Verification Pending Review
+                  {kyc.failureCode ===
+                  'DOCUMENT_INSPECTION_ONLY_NOT_REGISTRY_VERIFIED'
+                    ? 'Passport Document Inspection — Pending Compliance Review'
+                    : 'Verification Pending Review'}
                 </p>
               </div>
-              <p className="text-sm text-slate-700 leading-relaxed">
-                Your verification submission is currently awaiting review from
-                the provider. Financial features remain locked until both
-                identity and biometric liveness checks are approved.
+              <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                {kyc.failureCode ===
+                'DOCUMENT_INSPECTION_ONLY_NOT_REGISTRY_VERIFIED'
+                  ? 'Your international passport document inspection and active liveness face match completed, but document inspection does NOT perform a global government registry lookup. Financial features and NGN salary account provisioning remain locked.'
+                  : 'Your verification submission is currently awaiting review from the provider. Financial features remain locked until both identity and biometric liveness checks are approved.'}
               </p>
               {kyc.identityMaskedValue && (
-                <p className="text-xs text-slate-600 font-mono tabular-nums">
+                <p className="text-xs text-slate-600 dark:text-slate-300 font-mono tabular-nums">
                   Submitted {kyc.identityType}: {kyc.identityMaskedValue}
                 </p>
               )}
@@ -1015,16 +1389,16 @@ export function NigerianKycFlow({
             noValidate
             className="space-y-5"
           >
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 flex items-start gap-3">
+            <div className="rounded-lg border border-slate-200 dark:border-[#263B59] bg-slate-50/70 dark:bg-[#0B1424] p-4 flex items-start gap-3">
               <KeyRound
-                className="h-5 w-5 text-blue-600 mt-0.5 shrink-0"
+                className="h-5 w-5 text-blue-600 dark:text-[#55BCFB] mt-0.5 shrink-0"
                 aria-hidden="true"
               />
-              <div className="text-sm text-slate-700 leading-relaxed">
-                <p className="font-semibold text-slate-900">
+              <div className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                <p className="font-semibold text-slate-900 dark:text-white">
                   Verify {kyc.identityType} confirmation code
                 </p>
-                <p className="mt-0.5 text-xs text-slate-600">
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
                   Enter the one-time verification code issued by the provider to
                   confirm ownership of {kyc.identityMaskedValue}.
                 </p>
@@ -1051,7 +1425,7 @@ export function NigerianKycFlow({
               <FieldError messages={challengeFieldErrors['code']} />
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-200">
+            <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-200 dark:border-[#22344D]">
               <Button
                 type="submit"
                 isLoading={submittingChallenge}
@@ -1089,115 +1463,321 @@ export function NigerianKycFlow({
               </AlertBanner>
             )}
 
+            {/* Region Selection Cards: Nigeria Registry vs International Passport Document Sandbox */}
             <div>
-              <Label>Choose one Nigerian identity method</Label>
-              <p className="mt-1 text-xs text-slate-500">
-                Select either your Bank Verification Number (BVN) or your
-                National Identification Number (NIN). You do not need to submit
-                both.
-              </p>
+              <Label>Verification Region</Label>
+              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  disabled={!isNigeriaProfile}
+                  onClick={() => {
+                    if (!isNigeriaProfile) return;
+                    setPassportMode('nigerian_registry');
+                    if (identityType === 'PASSPORT') {
+                      setIdentityType('BVN');
+                    }
+                    setIdentityNumber('');
+                    setDocumentImageBase64('');
+                    setDocumentFileName(null);
+                    setSandboxOutcome('');
+                    setIdentityFieldErrors({});
+                    setProviderBanner(null);
+                  }}
+                  className={`text-left rounded-xl border p-3.5 transition-colors ${
+                    !isDocumentInspectionStep1 && isNigeriaProfile
+                      ? 'border-[#2DA9F8] bg-[#EDF6FF]/70 dark:bg-[#132944] ring-1 ring-[#2DA9F8] cursor-pointer'
+                      : isNigeriaProfile
+                        ? 'border-slate-200 dark:border-[#263B59] bg-white dark:bg-[#0B1424] hover:border-slate-300 dark:hover:border-slate-600 cursor-pointer'
+                        : 'border-slate-200 dark:border-[#263B59] bg-slate-50/80 dark:bg-[#0B1424] opacity-65 cursor-not-allowed'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Nigeria Registry (BVN · NIN
+                      {supportsPassportRegistry ? ' · NG Passport' : ''})
+                    </span>
+                    {!isDocumentInspectionStep1 && isNigeriaProfile && (
+                      <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[#2DA9F8]">
+                        <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                    {isNigeriaProfile
+                      ? `Official Nigerian registry verification via ${providerDisplayName}.`
+                      : `Requires Nigeria (NG) operating country (currently ${canonicalCountry}).`}
+                  </p>
+                </button>
 
-              <div
-                className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3"
-                role="radiogroup"
-                aria-label="Nigerian identity verification type"
-              >
-                {(
-                  [
-                    {
-                      id: 'BVN',
-                      title: 'Bank Verification Number (BVN)',
-                      subtitle: '11-digit NIBSS banking identity',
-                    },
-                    {
-                      id: 'NIN',
-                      title: 'National Identification Number (NIN)',
-                      subtitle: '11-digit NIMC national identity',
-                    },
-                  ] as const
-                ).map((option) => {
-                  const selected = identityType === option.id;
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      onClick={() => {
-                        setIdentityType(option.id);
-                        setIdentityNumber('');
-                        setIdentityFieldErrors({});
-                        setProviderBanner(null);
-                      }}
-                      className={`text-left rounded-xl border p-4 transition-colors cursor-pointer ${
-                        selected
-                          ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600'
-                          : 'border-slate-200 bg-white hover:border-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-slate-900">
-                          {option.title}
-                        </span>
-                        <span
-                          className={`h-4 w-4 rounded-full border flex items-center justify-center shrink-0 ${
-                            selected
-                              ? 'border-blue-600 bg-blue-600'
-                              : 'border-slate-300'
-                          }`}
-                          aria-hidden="true"
-                        >
-                          {selected && (
-                            <span className="h-1.5 w-1.5 rounded-full bg-white" />
-                          )}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {option.subtitle}
-                      </p>
-                    </button>
-                  );
-                })}
+                <button
+                  type="button"
+                  disabled={!supportsPassportDocumentSandbox}
+                  onClick={() => {
+                    if (!supportsPassportDocumentSandbox) return;
+                    setIdentityType('PASSPORT');
+                    setPassportMode('document_inspection');
+                    setIdentityNumber('');
+                    setIdentityFieldErrors({});
+                    setProviderBanner(null);
+                  }}
+                  className={`text-left rounded-xl border p-3.5 transition-colors ${
+                    isDocumentInspectionStep1
+                      ? 'border-[#2DA9F8] bg-[#EDF6FF]/70 dark:bg-[#132944] ring-1 ring-[#2DA9F8] cursor-pointer'
+                      : supportsPassportDocumentSandbox
+                        ? 'border-slate-200 dark:border-[#263B59] bg-white dark:bg-[#0B1424] hover:border-slate-300 dark:hover:border-slate-600 cursor-pointer'
+                        : 'border-slate-200 dark:border-[#263B59] bg-slate-50/80 dark:bg-[#0B1424] opacity-65 select-none cursor-not-allowed'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                      International Passport (Sandbox Doc Check)
+                    </span>
+                    {isDocumentInspectionStep1 ? (
+                      <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[#2DA9F8]">
+                        <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        {supportsPassportDocumentSandbox
+                          ? 'Sandbox only'
+                          : 'Coming soon'}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {supportsPassportDocumentSandbox
+                      ? 'Document inspection only (no global registry lookup). Routes to review.'
+                      : 'International document inspection is not enabled in this environment.'}
+                  </p>
+                </button>
               </div>
+              {!isNigeriaProfile && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+                  <span>
+                    Profile country is <span className="font-mono font-semibold">{canonicalCountry}</span>.
+                    Need Nigerian BVN, NIN, or Nigerian Passport verification?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onEditProfileBasics
+                        ? onEditProfileBasics()
+                        : onNavigate('/settings')
+                    }
+                    className="font-semibold underline hover:no-underline cursor-pointer"
+                  >
+                    Switch country to Nigeria (NG)
+                  </button>
+                </div>
+              )}
             </div>
 
-            <div>
-              <Label htmlFor="kyc-identity-number">
-                {identityType === 'BVN'
-                  ? 'Bank Verification Number (11 digits)'
-                  : 'National Identification Number (11 digits)'}
-              </Label>
-              <Input
-                id="kyc-identity-number"
-                name="identityNumber"
-                inputMode="numeric"
-                autoComplete="off"
-                maxLength={11}
-                value={identityNumber}
-                onChange={(e) =>
-                  setIdentityNumber(e.target.value.replace(/\D/g, '').slice(0, 11))
-                }
-                hasError={Boolean(identityFieldErrors['identityNumber'])}
-                placeholder={
-                  identityType === 'BVN'
-                    ? 'Enter your 11-digit BVN'
-                    : 'Enter your 11-digit NIN'
-                }
-                className="mt-1.5 font-mono tracking-wider tabular-nums"
-                required
-              />
-              <FieldError messages={identityFieldErrors['identityNumber']} />
-              <p className="mt-2 text-xs text-slate-500 flex items-center gap-1.5">
-                <Lock className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
-                <span>
-                  Transmitted over TLS directly to {providerDisplayName} for
-                  verification. PaySplit never stores your raw {identityType} in
-                  the database.
-                </span>
-              </p>
-            </div>
+            {!isDocumentInspectionStep1 ? (
+              <>
+                <div>
+                  <Label>Choose One Nigerian Identity Method</Label>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Select one Nigerian identity method (BVN, NIN
+                    {supportsPassportRegistry
+                      ? ', or Nigerian International Passport'
+                      : ''}
+                    ). You do not need to submit more than one.
+                  </p>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
+                  <div
+                    className={`mt-3 grid gap-1.5 rounded-xl bg-slate-100 dark:bg-[#152338] p-1 ${
+                      supportsPassportRegistry ? 'grid-cols-3' : 'grid-cols-2'
+                    }`}
+                    role="radiogroup"
+                    aria-label="Nigerian identity verification type"
+                  >
+                    {(
+                      [
+                        { id: 'BVN' as const, title: 'BVN' },
+                        { id: 'NIN' as const, title: 'NIN' },
+                        ...(supportsPassportRegistry
+                          ? [
+                              {
+                                id: 'PASSPORT' as const,
+                                title: 'NG Passport',
+                              },
+                            ]
+                          : []),
+                      ]
+                    ).map((option) => {
+                      const selected = identityType === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setIdentityType(option.id);
+                            setPassportMode('nigerian_registry');
+                            setIdentityNumber('');
+                            setIdentityFieldErrors({});
+                            setProviderBanner(null);
+                          }}
+                          className={`rounded-lg px-3 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                            selected
+                              ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {option.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <Label htmlFor="kyc-identity-number">
+                    {identityType === 'BVN'
+                      ? 'Bank Verification Number (11 digits)'
+                      : identityType === 'NIN'
+                        ? 'National Identification Number (11 digits)'
+                        : 'Nigerian International Passport Number (1 letter + 8 digits)'}
+                  </Label>
+                  <Input
+                    id="kyc-identity-number"
+                    name="identityNumber"
+                    inputMode={identityType === 'PASSPORT' ? 'text' : 'numeric'}
+                    autoComplete="off"
+                    maxLength={identityType === 'PASSPORT' ? 9 : 11}
+                    value={identityNumber}
+                    onChange={(e) =>
+                      setIdentityNumber(
+                        identityType === 'PASSPORT'
+                          ? e.target.value
+                              .replace(/[^a-zA-Z0-9]/g, '')
+                              .toUpperCase()
+                              .slice(0, 9)
+                          : e.target.value.replace(/\D/g, '').slice(0, 11),
+                      )
+                    }
+                    hasError={Boolean(identityFieldErrors['identityNumber'])}
+                    placeholder={
+                      identityType === 'BVN'
+                        ? 'Enter your 11-digit BVN'
+                        : identityType === 'NIN'
+                          ? 'Enter your 11-digit NIN'
+                          : 'e.g. A12345678'
+                    }
+                    className="mt-1.5 font-mono tracking-wider tabular-nums"
+                    required
+                  />
+                  <FieldError messages={identityFieldErrors['identityNumber']} />
+                  {identityType === 'BVN' && (
+                    <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                      Need your BVN? Dial{' '}
+                      <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                        *565*0#
+                      </span>{' '}
+                      from your registered Nigerian phone line.
+                    </p>
+                  )}
+                  {identityType === 'PASSPORT' && (
+                    <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-300">
+                      Covers <strong>Nigerian international passports only</strong>{' '}
+                      via the NIS registry (matched against your profile surname:{' '}
+                      <span className="font-semibold">{profile.lastName}</span>).
+                    </p>
+                  )}
+                  <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Lock className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0" aria-hidden="true" />
+                    <span>
+                      Transmitted over TLS directly to {providerDisplayName} for
+                      verification. PaySplit never stores your raw {identityType}{' '}
+                      in the database.
+                    </span>
+                  </p>
+                </div>
+              </>
+            ) : (
+              /* International Passport Document Inspection (Bytid Sandbox) */
+              <div className="space-y-4">
+                <AlertBanner
+                  tone="info"
+                  title="Document Inspection Only — No Global Passport Registry Lookup"
+                >
+                  This sandbox workflow uses Bytid <code>/v1/documents/verify</code>{' '}
+                  with <code>verify_with_registry: false</code>. It inspects the
+                  uploaded passport biodata page and matches your active liveness
+                  session, but does <strong>not</strong> verify against foreign
+                  government registries and routes completed checks to compliance
+                  review (NGN salary account remains locked).
+                </AlertBanner>
+
+                <div>
+                  <Label htmlFor="kyc-passport-document">
+                    Passport Biodata Page Photo (JPEG, PNG, or WebP)
+                  </Label>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                    <input
+                      id="kyc-passport-document"
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={handlePassportFileSelect}
+                      className="block w-full max-w-sm text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:rounded-lg file:border file:border-slate-300 dark:file:border-[#263B59] file:bg-white dark:file:bg-[#152338] file:px-3 file:py-2 file:text-xs file:font-semibold file:text-slate-700 dark:file:text-slate-200 hover:file:bg-slate-50 cursor-pointer"
+                    />
+                    {supportsSandboxSimulation && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setDocumentImageBase64(SANDBOX_PLACEHOLDER_DOC_BASE64);
+                          setDocumentFileName('sandbox-passport-sample.png');
+                          setIdentityFieldErrors({});
+                        }}
+                      >
+                        Use sandbox sample image
+                      </Button>
+                    )}
+                  </div>
+                  {documentFileName && (
+                    <p className="mt-1.5 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                      Ready to transmit (held in memory only): {documentFileName}
+                    </p>
+                  )}
+                  <FieldError
+                    messages={identityFieldErrors['documentImageBase64']}
+                  />
+                </div>
+
+                {supportsSandboxSimulation && (
+                  <div>
+                    <Label htmlFor="kyc-sandbox-outcome">
+                      Sandbox Test Outcome (Optional — Sandbox Only)
+                    </Label>
+                    <select
+                      id="kyc-sandbox-outcome"
+                      value={sandboxOutcome}
+                      onChange={(e) =>
+                        setSandboxOutcome(
+                          e.target.value as BytidDocumentSandboxOutcome | '',
+                        )
+                      }
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 dark:border-[#263B59] bg-white dark:bg-[#0B1424] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-[#2DA9F8] focus:outline-hidden"
+                    >
+                      <option value="">Default Bytid sandbox behavior</option>
+                      {SANDBOX_DOCUMENT_OUTCOMES.map((item) => (
+                        <option key={item.value} value={item.value}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                    <FieldError
+                      messages={identityFieldErrors['sandboxOutcome']}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-[#1E304A]">
               <Button
                 type="button"
                 variant="ghost"
@@ -1209,9 +1789,19 @@ export function NigerianKycFlow({
                 type="submit"
                 disabled={!providerConfigured}
                 isLoading={submittingIdentity}
-                loadingLabel={`Verifying ${identityType}...`}
+                loadingLabel={
+                  isDocumentInspectionStep1
+                    ? 'Inspecting passport...'
+                    : `Verifying ${identityType}...`
+                }
               >
-                <span>Verify {identityType}</span>
+                <span>
+                  {isDocumentInspectionStep1
+                    ? 'Inspect Passport Document'
+                    : identityType === 'PASSPORT'
+                      ? 'Verify Nigerian Passport'
+                      : `Verify ${identityType}`}
+                </span>
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </Button>
             </div>
@@ -1219,10 +1809,10 @@ export function NigerianKycFlow({
         ) : (
           /* STEP 5: BIOMETRIC LIVENESS CAPTURE STAGE */
           <div className="space-y-6">
-            <div className="rounded-lg border border-emerald-200/90 bg-emerald-50/50 px-4 py-3 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-sm text-emerald-950">
+            <div className="rounded-lg border border-emerald-200/90 dark:border-emerald-800/70 bg-emerald-50/50 dark:bg-emerald-950/40 px-4 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-sm text-emerald-950 dark:text-emerald-100">
                 <CheckCircle2
-                  className="h-4 w-4 text-emerald-600 shrink-0"
+                  className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0"
                   aria-hidden="true"
                 />
                 <span>
@@ -1255,33 +1845,112 @@ export function NigerianKycFlow({
 
             {/* Zero-persistence re-confirmation input when returning after a page reload */}
             {needsIdentityReentryForFaceMatch && (
-              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2">
-                <Label htmlFor="kyc-confirm-identity">
-                  Confirm your 11-digit {kyc.identityType} (
-                  <span className="font-mono">{kyc.identityMaskedValue}</span>)
-                </Label>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Because PaySplit never stores your raw {kyc.identityType} in
-                  the database, re-enter it here so {providerDisplayName} can
-                  match your live biometric check against your official
-                  government photo.
-                </p>
-                <Input
-                  id="kyc-confirm-identity"
-                  inputMode="numeric"
-                  autoComplete="off"
-                  maxLength={11}
-                  value={confirmIdentityNumber}
-                  onChange={(e) => {
-                    setConfirmIdentityNumber(
-                      e.target.value.replace(/\D/g, '').slice(0, 11),
-                    );
-                    setConfirmIdentityError(null);
-                  }}
-                  hasError={Boolean(confirmIdentityError)}
-                  placeholder={`Re-enter your 11-digit ${kyc.identityType}`}
-                  className="font-mono tracking-wider tabular-nums max-w-xs"
-                />
+              <div className="rounded-lg border border-slate-200 dark:border-[#263B59] bg-slate-50/70 dark:bg-[#0B1424] p-4 space-y-2.5">
+                {isDocumentInspectionKyc ? (
+                  <>
+                    <Label htmlFor="kyc-confirm-passport-doc">
+                      Re-select your passport biodata page photo
+                    </Label>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      Because PaySplit never stores raw passport photos on our
+                      servers, re-select your passport biodata page image so{' '}
+                      {providerDisplayName} can match it against your active
+                      liveness session.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <input
+                        id="kyc-confirm-passport-doc"
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        onChange={handlePassportFileSelect}
+                        className="block w-full max-w-xs text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:rounded-lg file:border file:border-slate-300 dark:file:border-[#263B59] file:bg-white dark:file:bg-[#152338] file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 dark:file:text-slate-200 cursor-pointer"
+                      />
+                      {supportsSandboxSimulation && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setDocumentImageBase64(
+                              SANDBOX_PLACEHOLDER_DOC_BASE64,
+                            );
+                            setDocumentFileName('sandbox-passport-sample.png');
+                            setConfirmIdentityError(null);
+                          }}
+                        >
+                          Use sandbox sample
+                        </Button>
+                      )}
+                    </div>
+                    {documentFileName && (
+                      <p className="text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                        Selected: {documentFileName}
+                      </p>
+                    )}
+                    {supportsSandboxSimulation && (
+                      <select
+                        aria-label="Sandbox face match outcome"
+                        value={sandboxOutcome}
+                        onChange={(e) =>
+                          setSandboxOutcome(
+                            e.target.value as BytidDocumentSandboxOutcome | '',
+                          )
+                        }
+                        className="w-full max-w-xs rounded-lg border border-slate-200 dark:border-[#263B59] bg-white dark:bg-[#0F1A2B] px-3 py-2 text-xs text-slate-900 dark:text-white"
+                      >
+                        <option value="">Default sandbox face-match outcome</option>
+                        {SANDBOX_DOCUMENT_OUTCOMES.map((item) => (
+                          <option key={item.value} value={item.value}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <Label htmlFor="kyc-confirm-identity">
+                      Confirm your{' '}
+                      {kyc.identityType === 'PASSPORT'
+                        ? 'Nigerian Passport'
+                        : `11-digit ${kyc.identityType}`}{' '}
+                      (<span className="font-mono">{kyc.identityMaskedValue}</span>)
+                    </Label>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      Because PaySplit never stores your raw {kyc.identityType} in
+                      the database, re-enter it here so {providerDisplayName} can
+                      match your live biometric check against your official
+                      government photo.
+                    </p>
+                    <Input
+                      id="kyc-confirm-identity"
+                      inputMode={
+                        kyc.identityType === 'PASSPORT' ? 'text' : 'numeric'
+                      }
+                      autoComplete="off"
+                      maxLength={kyc.identityType === 'PASSPORT' ? 9 : 11}
+                      value={confirmIdentityNumber}
+                      onChange={(e) => {
+                        setConfirmIdentityNumber(
+                          kyc.identityType === 'PASSPORT'
+                            ? e.target.value
+                                .replace(/[^a-zA-Z0-9]/g, '')
+                                .toUpperCase()
+                                .slice(0, 9)
+                            : e.target.value.replace(/\D/g, '').slice(0, 11),
+                        );
+                        setConfirmIdentityError(null);
+                      }}
+                      hasError={Boolean(confirmIdentityError)}
+                      placeholder={
+                        kyc.identityType === 'PASSPORT'
+                          ? 'Re-enter passport (e.g. A12345678)'
+                          : `Re-enter your 11-digit ${kyc.identityType}`
+                      }
+                      className="font-mono tracking-wider tabular-nums max-w-xs"
+                    />
+                  </>
+                )}
                 {confirmIdentityError && (
                   <FieldError messages={[confirmIdentityError]} />
                 )}
@@ -1292,10 +1961,10 @@ export function NigerianKycFlow({
               /* HOSTED ACTIVE LIVENESS FLOW (BYTID) */
               <div className="space-y-5">
                 <div className="space-y-2">
-                  <p className="text-sm font-semibold text-slate-900">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
                     Hosted active liveness &amp; government-photo face match
                   </p>
-                  <ul className="space-y-1.5 text-xs text-slate-600 leading-relaxed">
+                  <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     <li>
                       1. Launch a secure {providerDisplayName} active liveness
                       session and complete the guided camera check.
@@ -1321,10 +1990,10 @@ export function NigerianKycFlow({
                   </AlertBanner>
                 )}
 
-                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-5 space-y-4">
+                <div className="rounded-xl border border-slate-200 dark:border-[#263B59] bg-slate-50/80 dark:bg-[#0B1424] p-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <p className="text-sm font-semibold text-slate-900">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
                         {livenessApproved
                           ? 'Active liveness passed — ready for face match'
                           : hostedSession?.hostedUrl ||
@@ -1332,7 +2001,7 @@ export function NigerianKycFlow({
                             ? 'Active liveness session in progress'
                             : 'Ready to start active liveness'}
                       </p>
-                      <p className="mt-0.5 text-xs text-slate-600">
+                      <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
                         {livenessApproved
                           ? `Verified session (${hostedPoll?.sessionId ?? kyc.livenessProviderReference ?? 'active'}) is confirmed usable for face matching.`
                           : 'PaySplit never captures or stores raw selfie images during hosted active liveness.'}
@@ -1348,13 +2017,13 @@ export function NigerianKycFlow({
                   {hostedSession?.hostedUrl &&
                     hostedSession.hostedUrl.startsWith('https://') &&
                     !livenessApproved && (
-                      <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-4 flex flex-wrap items-center justify-between gap-3">
-                        <div className="text-xs text-blue-950 space-y-0.5">
+                      <div className="rounded-lg border border-blue-200 dark:border-sky-800/70 bg-blue-50/60 dark:bg-sky-950/45 p-4 flex flex-wrap items-center justify-between gap-3">
+                        <div className="text-xs text-blue-950 dark:text-sky-100 space-y-0.5">
                           <p className="font-semibold">
                             Continue on {providerDisplayName}’s secure camera
                             page
                           </p>
-                          <p className="text-blue-900/80">
+                          <p className="text-blue-900/80 dark:text-sky-200/80">
                             Session ID:{' '}
                             <span className="font-mono">
                               {hostedSession.sessionId ??
@@ -1377,7 +2046,7 @@ export function NigerianKycFlow({
                       </div>
                     )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-[#22344D]">
                     <Button
                       type="button"
                       variant="ghost"
@@ -1466,11 +2135,11 @@ export function NigerianKycFlow({
               <>
                 {/* Liveness instructions */}
                 <div className="space-y-2">
-                  <p className="text-sm font-semibold text-slate-900">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
                     Live selfie capture guidelines (anti-spoof liveness &amp;
                     photo match)
                   </p>
-                  <ul className="space-y-1.5 text-xs text-slate-600 leading-relaxed">
+                  <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     {livenessInstructions.map((item, idx) => (
                       <li key={idx}>
                         {idx + 1}. {item}
@@ -1486,7 +2155,7 @@ export function NigerianKycFlow({
                 )}
 
                 {/* Camera viewport / Oval Guide */}
-                <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-950 p-6 min-h-[300px] relative overflow-hidden">
+                <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 dark:border-[#263B59] bg-slate-950 p-6 min-h-[300px] relative overflow-hidden">
                   {cameraState === 'active' ? (
                     <div className="relative w-full max-w-sm aspect-square rounded-xl overflow-hidden bg-black flex items-center justify-center">
                       <video
@@ -1495,12 +2164,12 @@ export function NigerianKycFlow({
                         muted
                         className="h-full w-full object-cover scale-x-[-1]"
                       />
-                      {/* Oval face alignment guide */}
+                      {/* Figma P15 Green Oval Face Alignment Guide */}
                       <div
                         aria-hidden="true"
                         className="pointer-events-none absolute inset-0 flex items-center justify-center"
                       >
-                        <div className="h-60 w-44 rounded-full border-2 border-dashed border-white/85 shadow-[0_0_0_9999px_rgba(15,23,42,0.52)]" />
+                        <div className="h-60 w-44 rounded-full border-4 border-emerald-500 shadow-[0_0_0_9999px_rgba(3,9,20,0.58)]" />
                       </div>
                       <p className="absolute bottom-3 left-0 right-0 text-center text-xs font-medium text-white">
                         Position your face inside the oval
@@ -1549,7 +2218,7 @@ export function NigerianKycFlow({
                 </div>
 
                 {/* Liveness Controls */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200 dark:border-[#22344D]">
                   {cameraState === 'active' ? (
                     <>
                       <Button
@@ -1615,25 +2284,31 @@ export function NigerianKycFlow({
             )}
           </div>
         )}
-      </Surface>
+      </div>
 
-      {/* Right Rail: Live Server-Enforced Verification & Privacy Status */}
-      <div className="space-y-6">
-        <Surface className="p-6 space-y-4">
-          <h3 className="font-display text-sm font-bold text-slate-900">
+      {/* Verification Checkpoints Rail */}
+      <div
+        className={
+          embedded
+            ? 'grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-[#1E304A]'
+            : 'space-y-6'
+        }
+      >
+        <Surface className="p-5 space-y-3.5">
+          <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
             Verification Checkpoints
           </h3>
           <dl className="space-y-3 text-xs">
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <dt className="text-slate-500">Overall KYC</dt>
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-[#1E304A]">
+              <dt className="text-slate-500 dark:text-slate-400">Overall KYC</dt>
               <dd
                 className={`font-semibold ${statusToneClass(kyc.overallStatus)}`}
               >
                 {formatVerificationStatus(kyc.overallStatus)}
               </dd>
             </div>
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <dt className="text-slate-500">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-[#1E304A]">
+              <dt className="text-slate-500 dark:text-slate-400">
                 Identity ({kyc.identityType ?? 'BVN / NIN'})
               </dt>
               <dd
@@ -1642,31 +2317,39 @@ export function NigerianKycFlow({
                 {formatVerificationStatus(kyc.identityStatus)}
               </dd>
             </div>
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <dt className="text-slate-500">Biometric Liveness</dt>
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-[#1E304A]">
+              <dt className="text-slate-500 dark:text-slate-400">
+                Biometric Liveness
+              </dt>
               <dd
                 className={`font-semibold ${statusToneClass(kyc.livenessStatus)}`}
               >
                 {formatVerificationStatus(kyc.livenessStatus)}
               </dd>
             </div>
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <dt className="text-slate-500">ID Photo Face Match</dt>
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-[#1E304A]">
+              <dt className="text-slate-500 dark:text-slate-400">
+                ID Photo Face Match
+              </dt>
               <dd
                 className={`font-semibold ${statusToneClass(kyc.faceMatchStatus)}`}
               >
                 {formatVerificationStatus(kyc.faceMatchStatus)}
               </dd>
             </div>
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <dt className="text-slate-500">Masked Reference</dt>
-              <dd className="font-mono text-slate-800 tabular-nums">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-[#1E304A]">
+              <dt className="text-slate-500 dark:text-slate-400">
+                Masked Reference
+              </dt>
+              <dd className="font-mono text-slate-800 dark:text-slate-200 tabular-nums">
                 {kyc.identityMaskedValue ?? 'Not submitted'}
               </dd>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <dt className="text-slate-500">Financial Execution</dt>
-              <dd className="font-semibold text-slate-800">
+              <dt className="text-slate-500 dark:text-slate-400">
+                Financial Execution
+              </dt>
+              <dd className="font-semibold text-slate-800 dark:text-slate-100">
                 {financialEligibility.isEligible ? 'Eligible' : 'Locked'}
               </dd>
             </div>
@@ -1674,10 +2357,10 @@ export function NigerianKycFlow({
         </Surface>
 
         <Surface className="p-6 space-y-3">
-          <h3 className="font-display text-sm font-bold text-slate-900">
+          <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
             Privacy &amp; Eligibility Safeguards
           </h3>
-          <div className="space-y-2.5 text-xs text-slate-600 leading-relaxed">
+          <div className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             <p>
               Identity validation (BVN or NIN),{' '}
               {isHostedActiveLiveness
@@ -1692,9 +2375,9 @@ export function NigerianKycFlow({
               references.
             </p>
             {identityApproved && (!livenessApproved || !faceMatchApproved) && (
-              <p className="text-amber-800 font-medium flex items-start gap-1.5 pt-2 border-t border-slate-100">
+              <p className="text-amber-800 dark:text-amber-200 font-medium flex items-start gap-1.5 pt-2 border-t border-slate-100 dark:border-[#1E304A]">
                 <AlertTriangle
-                  className="h-3.5 w-3.5 mt-0.5 shrink-0 text-amber-600"
+                  className="h-3.5 w-3.5 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400"
                   aria-hidden="true"
                 />
                 <span>
