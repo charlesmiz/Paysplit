@@ -1,10 +1,16 @@
 import crypto from 'node:crypto';
 import type { ProviderBankAccountRecord } from '../../../db/schema.ts';
 import {
+  normalizeEnvValue,
+  resolveAppMode,
+  type AppModeResolution,
+} from '../../../lib/security/app-mode.ts';
+import {
   maskIdentityNumber,
   redactSensitiveText,
 } from '../../../lib/security/redaction.ts';
 import type {
+  ProviderSandboxDiagnosticCode,
   SalaryAccountStatus,
   SalaryInflowStatus,
 } from '../../../shared/types/domain.ts';
@@ -27,6 +33,7 @@ export interface HePaidProviderOptions {
   webhookSecret?: string;
   baseUrl?: string;
   environment?: 'sandbox' | 'production';
+  appMode?: string;
   timeoutMs?: number;
   maxRetries?: number;
   retryDelayMs?: number;
@@ -37,6 +44,16 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_DELAY_MS = 250;
 export const HEPAID_WEBHOOK_TOLERANCE_SECONDS = 300;
+export const HEPAID_LIVE_KEY_PREFIXES = ['hp_live_', 'sk_live_', 'live_'] as const;
+
+const ALLOWED_EXACT_SANDBOX_HOSTS = new Set([
+  'hepaid-be-dev-14573850302.europe-west1.run.app',
+]);
+
+export function hasHePaidLiveKeyPrefix(apiKey: string): boolean {
+  const lower = normalizeEnvValue(apiKey).toLowerCase();
+  return HEPAID_LIVE_KEY_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
 
 function delayMs(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -44,14 +61,86 @@ function delayMs(ms: number): Promise<void> {
 }
 
 /**
- * Normalizes `HEPAID_BASE_URL` so both:
+ * Normalizes `HEPAID_BASE_URL` (stripping outer quotes/whitespace and trailing `/v1`)
+ * so both:
  * - `https://hepaid-be-dev-14573850302.europe-west1.run.app`
  * - `https://hepaid-be-dev-14573850302.europe-west1.run.app/v1`
  * resolve to the origin without ever producing `/v1/v1/...`.
  */
 export function normalizeHePaidBaseUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  const trimmed = normalizeEnvValue(rawUrl).replace(/\/+$/, '');
   return trimmed.replace(/\/v1$/i, '');
+}
+
+export function validateHePaidSandboxBaseUrl(rawUrl: string):
+  | { valid: true; baseUrl: string }
+  | {
+      valid: false;
+      code: 'HEPAID_INVALID_BASE_URL' | 'HEPAID_LIVE_URL_FORBIDDEN';
+      message: string;
+    } {
+  const normalized = normalizeHePaidBaseUrl(rawUrl);
+  if (!normalized) {
+    return {
+      valid: false,
+      code: 'HEPAID_INVALID_BASE_URL',
+      message: 'HEPAID_BASE_URL is not configured on this server.',
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    return {
+      valid: false,
+      code: 'HEPAID_INVALID_BASE_URL',
+      message:
+        'HEPAID_BASE_URL is not a valid URL. Configure the HTTPS HePaid sandbox base URL.',
+    };
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return {
+      valid: false,
+      code: 'HEPAID_INVALID_BASE_URL',
+      message:
+        'HEPAID_BASE_URL must use HTTPS for server-to-provider communication.',
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isExplicitLiveHost =
+    host === 'api.hepaid.com' ||
+    host === 'hepaid.com' ||
+    /(^|[.-])(live|prod|production)([.-]|$)/.test(host);
+
+  if (isExplicitLiveHost) {
+    return {
+      valid: false,
+      code: 'HEPAID_LIVE_URL_FORBIDDEN',
+      message:
+        'Live or production HePaid base URLs are blocked in this sandbox-only assessment build.',
+    };
+  }
+
+  const isAllowedSandboxHost =
+    ALLOWED_EXACT_SANDBOX_HOSTS.has(host) ||
+    host.includes('sandbox') ||
+    host.includes('-dev') ||
+    host.endsWith('.test') ||
+    host.endsWith('.local');
+
+  if (!isAllowedSandboxHost) {
+    return {
+      valid: false,
+      code: 'HEPAID_LIVE_URL_FORBIDDEN',
+      message:
+        'HEPAID_BASE_URL does not match an approved HePaid sandbox/dev host. Use the official HePaid sandbox URL.',
+    };
+  }
+
+  return { valid: true, baseUrl: normalized };
 }
 
 function extractHeader(
@@ -250,56 +339,109 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
     webhookSecret: string;
     baseUrl: string;
     environment: 'sandbox' | 'production';
+    rawEnv: string;
+    appModeResolution: AppModeResolution;
+    liveKey: boolean;
+    baseUrlValidation: ReturnType<typeof validateHePaidSandboxBaseUrl>;
+    diagnosticCode: ProviderSandboxDiagnosticCode;
+    diagnosticMessage: string;
+    configured: boolean;
   } {
-    const apiKey = (
-      this.explicitOptions.apiKey ??
-      process.env['HEPAID_API_KEY'] ??
-      ''
-    ).trim();
-    const webhookSecret = (
-      this.explicitOptions.webhookSecret ??
-      process.env['HEPAID_WEBHOOK_SECRET'] ??
-      ''
-    ).trim();
-    const baseUrlRaw =
-      this.explicitOptions.baseUrl ?? process.env['HEPAID_BASE_URL'] ?? '';
-    const baseUrl = normalizeHePaidBaseUrl(baseUrlRaw);
-    const envRaw = (
-      this.explicitOptions.environment ??
-      process.env['HEPAID_ENV'] ??
-      'sandbox'
-    )
-      .trim()
-      .toLowerCase();
+    const apiKey = normalizeEnvValue(
+      this.explicitOptions.apiKey ?? process.env['HEPAID_API_KEY'],
+    );
+    const webhookSecret = normalizeEnvValue(
+      this.explicitOptions.webhookSecret ?? process.env['HEPAID_WEBHOOK_SECRET'],
+    );
+    const baseUrl = normalizeHePaidBaseUrl(
+      this.explicitOptions.baseUrl ?? process.env['HEPAID_BASE_URL'] ?? '',
+    );
+    const rawEnv = normalizeEnvValue(
+      this.explicitOptions.environment ?? process.env['HEPAID_ENV'],
+    ).toLowerCase();
     const environment: 'sandbox' | 'production' =
-      envRaw === 'production' ? 'production' : 'sandbox';
+      rawEnv === 'production' || rawEnv === 'live' ? 'production' : 'sandbox';
+    const appModeResolution = resolveAppMode(this.explicitOptions.appMode);
+    const liveKey = Boolean(apiKey) && hasHePaidLiveKeyPrefix(apiKey);
+    const baseUrlValidation = validateHePaidSandboxBaseUrl(baseUrl);
+
+    let diagnosticCode: ProviderSandboxDiagnosticCode;
+    let diagnosticMessage: string;
+
+    if (appModeResolution.mode === 'live') {
+      diagnosticCode = 'PAYSPLIT_LIVE_MODE_FORBIDDEN';
+      diagnosticMessage = appModeResolution.message;
+    } else if (!appModeResolution.ok) {
+      diagnosticCode = 'PAYSPLIT_SANDBOX_MODE_REQUIRED';
+      diagnosticMessage = appModeResolution.message;
+    } else if (rawEnv === 'production' || rawEnv === 'live') {
+      diagnosticCode = 'HEPAID_LIVE_ENV_FORBIDDEN';
+      diagnosticMessage =
+        'Production HePaid mode (HEPAID_ENV=production) is blocked in this sandbox-only assessment build. Set HEPAID_ENV="sandbox".';
+    } else if (rawEnv !== 'sandbox') {
+      diagnosticCode = 'HEPAID_ENV_REQUIRED';
+      diagnosticMessage =
+        'HEPAID_ENV must be explicitly set to "sandbox" on this server; PaySplit fails closed when HEPAID_ENV is unset or unrecognized.';
+    } else if (liveKey) {
+      diagnosticCode = 'HEPAID_LIVE_KEY_FORBIDDEN';
+      diagnosticMessage =
+        'Live HePaid API keys are blocked in this sandbox-only assessment build. Configure a HePaid sandbox API key.';
+    } else if (!apiKey || !baseUrl) {
+      diagnosticCode = 'HEPAID_MISSING_CREDENTIALS';
+      diagnosticMessage =
+        'HePaid salary collection provider is not configured on this server. Set HEPAID_BASE_URL and HEPAID_API_KEY in server environment variables.';
+    } else if (!baseUrlValidation.valid) {
+      diagnosticCode = baseUrlValidation.code;
+      diagnosticMessage = baseUrlValidation.message;
+    } else {
+      diagnosticCode = 'HEPAID_SANDBOX_CONFIGURED';
+      diagnosticMessage =
+        'HePaid sandbox salary collection provider is configured and ready.';
+    }
+
+    const configured = diagnosticCode === 'HEPAID_SANDBOX_CONFIGURED';
 
     return {
       apiKey,
       webhookSecret,
       baseUrl,
       environment,
+      rawEnv,
+      appModeResolution,
+      liveKey,
+      baseUrlValidation,
+      diagnosticCode,
+      diagnosticMessage,
+      configured,
     };
   }
 
   public isConfigured(): boolean {
-    const { apiKey, baseUrl } = this.getConfig();
-    return Boolean(apiKey && baseUrl);
+    return this.getConfig().configured;
   }
 
   public getConfigurationStatus(): SalaryProviderConfigStatus {
-    const { apiKey, webhookSecret, baseUrl, environment } = this.getConfig();
+    const cfg = this.getConfig();
     const missingEnvVars: string[] = [];
-    if (!baseUrl) missingEnvVars.push('HEPAID_BASE_URL');
-    if (!apiKey) missingEnvVars.push('HEPAID_API_KEY');
-    if (!webhookSecret) missingEnvVars.push('HEPAID_WEBHOOK_SECRET');
+    if (!cfg.baseUrl) missingEnvVars.push('HEPAID_BASE_URL');
+    if (!cfg.apiKey) missingEnvVars.push('HEPAID_API_KEY');
+    if (!cfg.webhookSecret) missingEnvVars.push('HEPAID_WEBHOOK_SECRET');
+    if (cfg.appModeResolution.mode === 'missing') {
+      missingEnvVars.push('PAYSPLIT_APP_MODE');
+    }
+    if (!cfg.rawEnv) {
+      missingEnvVars.push('HEPAID_ENV');
+    }
 
     return {
       providerName: this.providerName,
-      configured: Boolean(apiKey && baseUrl),
-      webhookConfigured: Boolean(webhookSecret),
-      environment,
+      configured: cfg.configured,
+      webhookConfigured: Boolean(cfg.webhookSecret),
+      environment: cfg.environment,
       missingEnvVars,
+      diagnosticCode: cfg.diagnosticCode,
+      diagnosticMessage: cfg.diagnosticMessage,
+      appMode: cfg.appModeResolution.appMode,
     };
   }
 
@@ -307,6 +449,21 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
     HePaidSalaryCollectionProvider['getConfig']
   > {
     const cfg = this.getConfig();
+    if (
+      cfg.appModeResolution.mode === 'live' ||
+      cfg.rawEnv === 'production' ||
+      cfg.rawEnv === 'live' ||
+      cfg.liveKey ||
+      (Boolean(cfg.baseUrl) && !cfg.baseUrlValidation.valid)
+    ) {
+      throw new SalaryProviderError(
+        cfg.diagnosticMessage,
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+      );
+    }
+
     if (!cfg.apiKey || !cfg.baseUrl) {
       throw new SalaryProviderError(
         'HePaid salary collection provider is not configured on this server. Set HEPAID_BASE_URL and HEPAID_API_KEY in server environment variables (HEPAID_WEBHOOK_SECRET is optional until webhooks are registered).',
@@ -315,6 +472,16 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
         false,
       );
     }
+
+    if (!cfg.appModeResolution.ok || cfg.rawEnv !== 'sandbox') {
+      throw new SalaryProviderError(
+        cfg.diagnosticMessage,
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+      );
+    }
+
     return cfg;
   }
 
@@ -564,6 +731,15 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
       typeof dto['accountName'] === 'string' && dto['accountName'].trim()
         ? dto['accountName'].trim()
         : null;
+    const providerMode = normalizeProviderMode(dto['mode']);
+    if (providerMode === 'Live') {
+      throw new SalaryProviderError(
+        'HePaid returned a Live-mode virtual account while sandbox-only mode is enforced.',
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+      );
+    }
 
     return {
       providerName: this.providerName,
@@ -579,7 +755,7 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
         typeof dto['productId'] === 'string' && dto['productId'].trim()
           ? dto['productId'].trim()
           : null,
-      providerMode: normalizeProviderMode(dto['mode']),
+      providerMode,
       providerIdentityType:
         typeof dto['identityType'] === 'string' && dto['identityType'].trim()
           ? dto['identityType'].trim()
@@ -648,6 +824,15 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
         'INVALID_PROVIDER_RESPONSE',
         502,
         true,
+      );
+    }
+
+    if (mode === 'Live') {
+      throw new SalaryProviderError(
+        'HePaid authenticated in Live mode while sandbox-only mode is enforced.',
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
       );
     }
 
@@ -1182,6 +1367,16 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
     headers: Record<string, string | string[] | undefined>,
     nowMs: number = Date.now(),
   ): Promise<NormalizedPaymentWebhookEvent> {
+    const cfg = this.getConfig();
+    if (!cfg.appModeResolution.ok || cfg.rawEnv !== 'sandbox' || cfg.liveKey) {
+      throw new SalaryProviderError(
+        cfg.diagnosticMessage,
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+      );
+    }
+
     const sig = this.verifyWebhookSignature(rawBody, headers, nowMs);
     if (!sig.valid || sig.timestampSeconds === undefined) {
       const code =
@@ -1265,6 +1460,14 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
 
     const eventType = bodyEventType.toLowerCase();
     const providerMode = normalizeProviderMode(root['mode']);
+    if (providerMode === 'Live') {
+      throw new SalaryProviderError(
+        'Rejected Live-mode HePaid webhook while sandbox-only mode is enforced.',
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+      );
+    }
     const parsedCreatedAt =
       typeof root['createdAt'] === 'string' ? new Date(root['createdAt']) : null;
     const eventCreatedAt =
@@ -1489,14 +1692,24 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
 
     const inflowStatus: SalaryInflowStatus = 'confirmed';
 
+    const resolvedProviderMode =
+      normalizeProviderMode(txObj['mode']) ??
+      normalizeProviderMode(vaObj['mode']) ??
+      providerMode;
+    if (resolvedProviderMode === 'Live') {
+      throw new SalaryProviderError(
+        'Rejected Live-mode HePaid virtual_account.credited webhook while sandbox-only mode is enforced.',
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+      );
+    }
+
     return {
       providerName: this.providerName,
       providerEventId: bodyEventId,
       eventType,
-      providerMode:
-        normalizeProviderMode(txObj['mode']) ??
-        normalizeProviderMode(vaObj['mode']) ??
-        providerMode,
+      providerMode: resolvedProviderMode,
       providerProductId,
       eventCreatedAt,
       signatureTimestamp: sig.timestampSeconds,

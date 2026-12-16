@@ -1,6 +1,8 @@
 import type {
+  AppModeState,
   BytidDocumentSandboxOutcome,
   KycPassportMode,
+  KycProviderDiagnosticCode,
   NigerianIdentityType,
   VerificationStatus,
 } from '../../shared/types/domain.ts';
@@ -20,6 +22,7 @@ export type KycProviderErrorCode =
   | 'LIVENESS_SESSION_EXPIRED'
   | 'LIVENESS_NOT_PASSED'
   | 'SANDBOX_SIMULATION_FORBIDDEN'
+  | 'SANDBOX_ONLY_ENFORCED'
   | 'WEBHOOK_SECRET_UNCONFIGURED'
   | 'MISSING_WEBHOOK_SIGNATURE'
   | 'INVALID_WEBHOOK_SIGNATURE'
@@ -47,6 +50,9 @@ export interface ProviderConfigurationStatus {
   supportsSandboxSimulation?: boolean;
   supportsPassportRegistry?: boolean;
   supportsPassportDocumentSandbox?: boolean;
+  diagnosticCode: KycProviderDiagnosticCode;
+  diagnosticMessage: string;
+  appMode: AppModeState;
 }
 
 export interface StartIdentityVerificationInput {

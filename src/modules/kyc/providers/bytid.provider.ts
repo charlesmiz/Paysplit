@@ -1,10 +1,18 @@
 import crypto from 'node:crypto';
 import {
+  normalizeEnvValue,
+  resolveAppMode,
+  type AppModeResolution,
+} from '../../../lib/security/app-mode.ts';
+import {
   maskIdentityNumber,
   redactSensitiveText,
 } from '../../../lib/security/redaction.ts';
 import { stripImageDataUriPrefix } from '../../../lib/validation/kyc.ts';
-import type { VerificationStatus } from '../../../shared/types/domain.ts';
+import type {
+  KycProviderDiagnosticCode,
+  VerificationStatus,
+} from '../../../shared/types/domain.ts';
 import {
   KycProviderError,
   type FaceMatchVerificationResult,
@@ -31,6 +39,7 @@ export interface BytidProviderOptions {
   apiKey?: string;
   webhookSecret?: string;
   baseUrl?: string;
+  appMode?: string;
   timeoutMs?: number;
   maxRetries?: number;
   fetchImpl?: typeof fetch;
@@ -341,31 +350,59 @@ export class BytidKycProvider implements KycVerificationProvider {
     environment: 'sandbox' | 'production';
     keyFormatValid: boolean;
     isSandboxKey: boolean;
+    isLiveKey: boolean;
+    appModeResolution: AppModeResolution;
+    diagnosticCode: KycProviderDiagnosticCode;
+    diagnosticMessage: string;
+    configured: boolean;
   } {
-    const apiKey = (
-      this.explicitOptions.apiKey ??
-      process.env['BYTID_API_KEY'] ??
-      ''
-    ).trim();
-    const webhookSecret = (
-      this.explicitOptions.webhookSecret ??
-      process.env['BYTID_WEBHOOK_SECRET'] ??
-      ''
-    ).trim();
-    const baseUrl = (
-      this.explicitOptions.baseUrl ??
-      process.env['BYTID_BASE_URL'] ??
-      BYTID_DEFAULT_BASE_URL
-    )
-      .trim()
-      .replace(/\/+$/, '');
+    const apiKey = normalizeEnvValue(
+      this.explicitOptions.apiKey ?? process.env['BYTID_API_KEY'],
+    );
+    const webhookSecret = normalizeEnvValue(
+      this.explicitOptions.webhookSecret ?? process.env['BYTID_WEBHOOK_SECRET'],
+    );
+    const normalizedBase = normalizeEnvValue(
+      this.explicitOptions.baseUrl ?? process.env['BYTID_BASE_URL'],
+    );
+    const baseUrl = (normalizedBase || BYTID_DEFAULT_BASE_URL).replace(
+      /\/+$/,
+      '',
+    );
+    const appModeResolution = resolveAppMode(this.explicitOptions.appMode);
 
     const isSandboxKey = apiKey.startsWith('uvk_test_');
     const isLiveKey = apiKey.startsWith('uvk_live_');
-    const keyFormatValid = isSandboxKey || isLiveKey;
+    const keyFormatValid = isSandboxKey;
     const environment: 'sandbox' | 'production' = isLiveKey
       ? 'production'
       : 'sandbox';
+
+    let diagnosticCode: KycProviderDiagnosticCode;
+    let diagnosticMessage: string;
+
+    if (!apiKey) {
+      diagnosticCode = 'MISSING_BYTID_API_KEY';
+      diagnosticMessage =
+        'Server-side Bytid API key (BYTID_API_KEY) is not configured in this environment yet.';
+    } else if (isLiveKey) {
+      diagnosticCode = 'BYTID_LIVE_KEY_FORBIDDEN';
+      diagnosticMessage =
+        'BYTID_API_KEY uses a live key (uvk_live_...), which is blocked in this sandbox-only assessment build. Replace BYTID_API_KEY with a Bytid sandbox key starting with uvk_test_.';
+    } else if (!isSandboxKey) {
+      diagnosticCode = 'INVALID_BYTID_API_KEY_FORMAT';
+      diagnosticMessage =
+        'BYTID_API_KEY is present on the server, but its format is invalid for Bytid sandbox verification (expected a key starting with uvk_test_).';
+    } else if (!appModeResolution.ok) {
+      diagnosticCode = 'PAYSPLIT_SANDBOX_MODE_REQUIRED';
+      diagnosticMessage = appModeResolution.message;
+    } else {
+      diagnosticCode = 'BYTID_SANDBOX_CONFIGURED';
+      diagnosticMessage =
+        'Bytid sandbox KYC verification is configured with a uvk_test_ key under PAYSPLIT_APP_MODE=sandbox.';
+    }
+
+    const configured = Boolean(apiKey && isSandboxKey && appModeResolution.ok);
 
     return {
       apiKey,
@@ -374,38 +411,41 @@ export class BytidKycProvider implements KycVerificationProvider {
       environment,
       keyFormatValid,
       isSandboxKey,
+      isLiveKey,
+      appModeResolution,
+      diagnosticCode,
+      diagnosticMessage,
+      configured,
     };
   }
 
   public isConfigured(): boolean {
-    const { apiKey, keyFormatValid } = this.getCredentials();
-    return Boolean(apiKey && keyFormatValid);
+    return this.getCredentials().configured;
   }
 
   public getConfigurationStatus(): ProviderConfigurationStatus {
-    const { apiKey, keyFormatValid, environment, isSandboxKey } =
-      this.getCredentials();
+    const creds = this.getCredentials();
     const missingEnvVars: string[] = [];
-    if (!apiKey) {
+    if (!creds.apiKey) {
       missingEnvVars.push('BYTID_API_KEY');
     }
-
-    const isProductionRuntime =
-      (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
-
-    const sandboxSimulationAllowed =
-      Boolean(apiKey && isSandboxKey) && !isProductionRuntime;
+    if (!creds.appModeResolution.ok && creds.appModeResolution.mode === 'missing') {
+      missingEnvVars.push('PAYSPLIT_APP_MODE');
+    }
 
     return {
       providerName: this.providerName,
-      configured: Boolean(apiKey && keyFormatValid),
-      environment,
+      configured: creds.configured,
+      environment: creds.environment,
       missingEnvVars,
       faceMatchSupported: true,
       livenessMode: 'hosted_active_liveness',
-      supportsSandboxSimulation: sandboxSimulationAllowed,
-      supportsPassportRegistry: Boolean(apiKey && keyFormatValid),
-      supportsPassportDocumentSandbox: sandboxSimulationAllowed,
+      supportsSandboxSimulation: creds.configured,
+      supportsPassportRegistry: false,
+      supportsPassportDocumentSandbox: false,
+      diagnosticCode: creds.diagnosticCode,
+      diagnosticMessage: creds.diagnosticMessage,
+      appMode: creds.appModeResolution.appMode,
     };
   }
 
@@ -419,11 +459,27 @@ export class BytidKycProvider implements KycVerificationProvider {
         false,
       );
     }
-    if (!creds.keyFormatValid) {
+    if (creds.isLiveKey) {
       throw new KycProviderError(
-        'BYTID_API_KEY has an invalid format. Expected a Bytid API key starting with uvk_test_ or uvk_live_.',
+        'Live Bytid API keys (uvk_live_...) are forbidden in this sandbox-only assessment build. Configure a uvk_test_ sandbox key.',
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+      );
+    }
+    if (!creds.isSandboxKey) {
+      throw new KycProviderError(
+        'BYTID_API_KEY has an invalid format. Expected a Bytid sandbox API key starting with uvk_test_.',
         'PROVIDER_AUTH_ERROR',
         503,
+        false,
+      );
+    }
+    if (!creds.appModeResolution.ok) {
+      throw new KycProviderError(
+        creds.appModeResolution.message,
+        'SANDBOX_ONLY_ENFORCED',
+        403,
         false,
       );
     }
@@ -619,21 +675,19 @@ export class BytidKycProvider implements KycVerificationProvider {
     sandboxOutcome: string | undefined,
   ): void {
     if (!sandboxOutcome) return;
-    const creds = this.assertConfigured();
-    const isProductionRuntime =
-      (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
-    if (
-      isProductionRuntime ||
-      !creds.isSandboxKey ||
-      creds.environment !== 'sandbox'
-    ) {
+    const creds = this.getCredentials();
+    if (!creds.apiKey) {
+      this.assertConfigured();
+    }
+    if (creds.isLiveKey || !creds.appModeResolution.ok) {
       throw new KycProviderError(
-        'Bytid sandbox_outcome simulation is strictly forbidden in production or with live API keys.',
+        'Bytid sandbox_outcome simulation is strictly forbidden outside PAYSPLIT_APP_MODE=sandbox or with live API keys.',
         'SANDBOX_SIMULATION_FORBIDDEN',
         403,
         false,
       );
     }
+    this.assertConfigured();
   }
 
   private mapDocumentNegativeOutcome(
@@ -1216,23 +1270,25 @@ export class BytidKycProvider implements KycVerificationProvider {
   /**
    * Sandbox-only active liveness simulation:
    * POST /liveness/sessions/{id}/simulate { outcome, face? }
-   * Strictly blocked whenever NODE_ENV === 'production' OR API key is not a verified `uvk_test_` sandbox key.
+   * Strictly blocked whenever PAYSPLIT_APP_MODE !== 'sandbox' OR API key is not a verified `uvk_test_` sandbox key.
+   * Runtime NODE_ENV=production does NOT block legitimate sandbox operation when PAYSPLIT_APP_MODE=sandbox.
    */
   public async simulateSandboxLivenessSession(
     input: SimulateLivenessInput,
   ): Promise<LivenessSessionPollResult> {
-    const creds = this.assertConfigured();
-    const isProductionRuntime =
-      (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
-
-    if (isProductionRuntime || !creds.isSandboxKey || creds.environment !== 'sandbox') {
+    const creds = this.getCredentials();
+    if (!creds.apiKey) {
+      this.assertConfigured();
+    }
+    if (creds.isLiveKey || !creds.appModeResolution.ok) {
       throw new KycProviderError(
-        'Sandbox liveness simulation is strictly forbidden outside Bytid sandbox mode.',
+        'Sandbox liveness simulation is strictly forbidden outside PAYSPLIT_APP_MODE=sandbox with a uvk_test_ key.',
         'SANDBOX_SIMULATION_FORBIDDEN',
         403,
         false,
       );
     }
+    this.assertConfigured();
 
     const cleanId = input.sessionId.trim();
     if (!cleanId) {

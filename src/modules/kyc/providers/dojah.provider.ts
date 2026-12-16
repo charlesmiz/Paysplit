@@ -1,10 +1,18 @@
 import crypto from 'node:crypto';
 import {
+  normalizeEnvValue,
+  resolveAppMode,
+  type AppModeResolution,
+} from '../../../lib/security/app-mode.ts';
+import {
   maskIdentityNumber,
   redactSensitiveText,
 } from '../../../lib/security/redaction.ts';
 import { stripImageDataUriPrefix } from '../../../lib/validation/kyc.ts';
-import type { VerificationStatus } from '../../../shared/types/domain.ts';
+import type {
+  KycProviderDiagnosticCode,
+  VerificationStatus,
+} from '../../../shared/types/domain.ts';
 import {
   KycProviderError,
   type FaceMatchVerificationResult,
@@ -30,6 +38,7 @@ export interface DojahProviderOptions {
   privateKey?: string;
   webhookSecret?: string;
   environment?: 'sandbox' | 'production';
+  appMode?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
@@ -184,59 +193,84 @@ export class DojahKycProvider implements KycVerificationProvider {
     webhookSecret: string;
     environment: 'sandbox' | 'production';
     baseUrl: string;
+    appModeResolution: AppModeResolution;
+    diagnosticCode: KycProviderDiagnosticCode;
+    diagnosticMessage: string;
+    configured: boolean;
   } {
-    const appId = (
-      this.explicitOptions.appId ??
-      process.env['DOJAH_APP_ID'] ??
-      ''
-    ).trim();
-    const privateKey = (
-      this.explicitOptions.privateKey ??
-      process.env['DOJAH_PRIVATE_KEY'] ??
-      ''
-    ).trim();
-    const webhookSecret = (
-      this.explicitOptions.webhookSecret ??
-      process.env['DOJAH_WEBHOOK_SECRET'] ??
-      ''
-    ).trim();
-    const envRaw = (
-      this.explicitOptions.environment ??
-      process.env['DOJAH_ENV'] ??
-      'sandbox'
-    )
-      .trim()
-      .toLowerCase();
+    const appId = normalizeEnvValue(
+      this.explicitOptions.appId ?? process.env['DOJAH_APP_ID'],
+    );
+    const privateKey = normalizeEnvValue(
+      this.explicitOptions.privateKey ?? process.env['DOJAH_PRIVATE_KEY'],
+    );
+    const webhookSecret = normalizeEnvValue(
+      this.explicitOptions.webhookSecret ?? process.env['DOJAH_WEBHOOK_SECRET'],
+    );
+    const envRaw = normalizeEnvValue(
+      this.explicitOptions.environment ?? process.env['DOJAH_ENV'] ?? 'sandbox',
+    ).toLowerCase();
     const environment: 'sandbox' | 'production' =
       envRaw === 'production' ? 'production' : 'sandbox';
-    const baseUrl =
-      environment === 'production'
-        ? DOJAH_PRODUCTION_BASE_URL
-        : DOJAH_SANDBOX_BASE_URL;
+    const baseUrl = DOJAH_SANDBOX_BASE_URL;
+    const appModeResolution = resolveAppMode(this.explicitOptions.appMode);
 
-    return { appId, privateKey, webhookSecret, environment, baseUrl };
+    const hasCredentials = Boolean(appId && privateKey);
+    const sandboxAllowed =
+      appModeResolution.ok && environment === 'sandbox';
+    const configured = hasCredentials && sandboxAllowed;
+
+    let diagnosticCode: KycProviderDiagnosticCode = 'DOJAH_NOT_CONFIGURED';
+    let diagnosticMessage =
+      'Dojah KYC credentials are not configured on this server.';
+    if (!appModeResolution.ok) {
+      diagnosticCode = 'PAYSPLIT_SANDBOX_MODE_REQUIRED';
+      diagnosticMessage = appModeResolution.message;
+    } else if (environment !== 'sandbox') {
+      diagnosticCode = 'DOJAH_NOT_CONFIGURED';
+      diagnosticMessage =
+        'Dojah production environment is blocked in this sandbox-only assessment build.';
+    } else if (hasCredentials) {
+      diagnosticCode = 'DOJAH_SANDBOX_CONFIGURED';
+      diagnosticMessage =
+        'Dojah sandbox KYC verification is configured under PAYSPLIT_APP_MODE=sandbox.';
+    }
+
+    return {
+      appId,
+      privateKey,
+      webhookSecret,
+      environment,
+      baseUrl,
+      appModeResolution,
+      diagnosticCode,
+      diagnosticMessage,
+      configured,
+    };
   }
 
   public isConfigured(): boolean {
-    const { appId, privateKey } = this.getCredentials();
-    return Boolean(appId && privateKey);
+    return this.getCredentials().configured;
   }
 
   public getConfigurationStatus(): ProviderConfigurationStatus {
-    const { appId, privateKey, environment } = this.getCredentials();
+    const creds = this.getCredentials();
     const missingEnvVars: string[] = [];
-    if (!appId) missingEnvVars.push('DOJAH_APP_ID');
-    if (!privateKey) missingEnvVars.push('DOJAH_PRIVATE_KEY');
+    if (!creds.appId) missingEnvVars.push('DOJAH_APP_ID');
+    if (!creds.privateKey) missingEnvVars.push('DOJAH_PRIVATE_KEY');
 
     return {
       providerName: this.providerName,
-      configured: missingEnvVars.length === 0,
-      environment,
+      configured: creds.configured,
+      environment: creds.environment,
       missingEnvVars,
       faceMatchSupported: true,
       livenessMode: 'passive_image_pad',
       supportsPassportRegistry: false,
       supportsPassportDocumentSandbox: false,
+      diagnosticCode: creds.diagnosticCode,
+      diagnosticMessage: creds.diagnosticMessage,
+      appMode: creds.appModeResolution.appMode,
     };
   }
 
@@ -247,6 +281,16 @@ export class DojahKycProvider implements KycVerificationProvider {
         'Identity verification provider (Dojah) is not configured on this server. Configure DOJAH_APP_ID and DOJAH_PRIVATE_KEY in server environment variables.',
         'PROVIDER_NOT_CONFIGURED',
         503,
+        false,
+      );
+    }
+    if (!creds.appModeResolution.ok || creds.environment !== 'sandbox') {
+      throw new KycProviderError(
+        !creds.appModeResolution.ok
+          ? creds.appModeResolution.message
+          : 'Live Dojah environment is blocked in this sandbox-only assessment build.',
+        'SANDBOX_ONLY_ENFORCED',
+        403,
         false,
       );
     }

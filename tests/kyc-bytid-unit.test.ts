@@ -699,7 +699,9 @@ describe('BytidKycProvider — Hosted Active Liveness, Polling, Simulation Guard
     expect(dupFlag.failureCode).toBe('DUPLICATE_BIOMETRIC_FLAGGED');
   });
 
-  it('strictly restricts sandbox simulation to uvk_test_ keys in non-production environments', async () => {
+  it('restricts sandbox simulation to uvk_test_ keys under PAYSPLIT_APP_MODE=sandbox even when NODE_ENV=production', async () => {
+    const prevNodeEnv = process.env['NODE_ENV'];
+    const prevAppMode = process.env['PAYSPLIT_APP_MODE'];
     const fetchMock = vi.fn(async () =>
       jsonResponse({
         success: true,
@@ -712,48 +714,59 @@ describe('BytidKycProvider — Hosted Active Liveness, Polling, Simulation Guard
       }),
     );
 
-    // Sandbox key + non-prod -> allowed
-    process.env['NODE_ENV'] = 'test';
-    const sandboxProvider = new BytidKycProvider({
-      apiKey: TEST_SANDBOX_KEY,
-      fetchImpl: fetchMock as unknown as typeof fetch,
-    });
-    const simResult = await sandboxProvider.simulateSandboxLivenessSession({
-      sessionId: 'liv_sim_1',
-      outcome: 'passed',
-    });
-    expect(simResult.livenessStatus).toBe('APPROVED');
-    expect(simResult.usableForFaceMatch).toBe(true);
-
-    // Live key -> strictly forbidden
-    const liveProvider = new BytidKycProvider({
-      apiKey: TEST_LIVE_KEY,
-      fetchImpl: fetchMock as unknown as typeof fetch,
-    });
-    await expect(
-      liveProvider.simulateSandboxLivenessSession({
+    try {
+      // Sandbox key + NODE_ENV=production + PAYSPLIT_APP_MODE=sandbox -> allowed (Netlify parity)
+      process.env['NODE_ENV'] = 'production';
+      process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
+      const sandboxProvider = new BytidKycProvider({
+        apiKey: TEST_SANDBOX_KEY,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+      expect(sandboxProvider.getConfigurationStatus().supportsSandboxSimulation).toBe(
+        true,
+      );
+      const simResult = await sandboxProvider.simulateSandboxLivenessSession({
         sessionId: 'liv_sim_1',
         outcome: 'passed',
-      }),
-    ).rejects.toMatchObject({
-      code: 'SANDBOX_SIMULATION_FORBIDDEN',
-      statusCode: 403,
-    });
+      });
+      expect(simResult.livenessStatus).toBe('APPROVED');
+      expect(simResult.usableForFaceMatch).toBe(true);
 
-    // Sandbox key + NODE_ENV=production -> strictly forbidden
-    process.env['NODE_ENV'] = 'production';
-    expect(sandboxProvider.getConfigurationStatus().supportsSandboxSimulation).toBe(
-      false,
-    );
-    await expect(
-      sandboxProvider.simulateSandboxLivenessSession({
-        sessionId: 'liv_sim_1',
-        outcome: 'passed',
-      }),
-    ).rejects.toMatchObject({
-      code: 'SANDBOX_SIMULATION_FORBIDDEN',
-      statusCode: 403,
-    });
+      // Live key -> strictly forbidden
+      const liveProvider = new BytidKycProvider({
+        apiKey: TEST_LIVE_KEY,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+      await expect(
+        liveProvider.simulateSandboxLivenessSession({
+          sessionId: 'liv_sim_1',
+          outcome: 'passed',
+        }),
+      ).rejects.toMatchObject({
+        code: 'SANDBOX_SIMULATION_FORBIDDEN',
+        statusCode: 403,
+      });
+
+      // Sandbox key + PAYSPLIT_APP_MODE=production -> strictly forbidden (fail closed)
+      process.env['PAYSPLIT_APP_MODE'] = 'production';
+      expect(sandboxProvider.getConfigurationStatus().supportsSandboxSimulation).toBe(
+        false,
+      );
+      await expect(
+        sandboxProvider.simulateSandboxLivenessSession({
+          sessionId: 'liv_sim_1',
+          outcome: 'passed',
+        }),
+      ).rejects.toMatchObject({
+        code: 'SANDBOX_SIMULATION_FORBIDDEN',
+        statusCode: 403,
+      });
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
+      else process.env['NODE_ENV'] = prevNodeEnv;
+      if (prevAppMode === undefined) delete process.env['PAYSPLIT_APP_MODE'];
+      else process.env['PAYSPLIT_APP_MODE'] = prevAppMode;
+    }
   });
 });
 

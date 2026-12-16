@@ -371,8 +371,10 @@ export function AdminPayoutsPanel({
           tone="warning"
           title="HePaid sandbox payout provider is not fully configured"
         >
-          Missing or invalid server configuration:{' '}
-          {overview.provider.missingEnvVars.join(', ') || 'HEPAID_API_KEY'}.
+          {overview.provider.diagnosticMessage ??
+            `Missing or invalid server configuration: ${
+              overview.provider.missingEnvVars.join(', ') || 'HEPAID_API_KEY'
+            }.`}
         </AlertBanner>
       )}
 

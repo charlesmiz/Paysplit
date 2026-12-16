@@ -20,7 +20,7 @@ Many salaried earners in Nigeria receive a single monthly salary credit and must
 ### Customer Role (`customer`)
 - **Authentication & Account Security:** Email/password registration with verification tokens, login, password reset with single-use tokens and global session revocation, and Firebase Google Sign-In.
 - **Profile & Onboarding:** Country of residence and mobile number setup (`NG` primary launch market), guided onboarding checklist, and profile/settings management (with light and dark theme support).
-- **Identity Verification (KYC):** Multi-step Nigerian KYC workflow via Bytid (BVN, NIN, and Nigerian Passport registry lookups, hosted active liveness sessions, and government-photo face matching; Dojah retained as a selectable fallback adapter).
+- **Identity Verification (KYC):** Multi-step Nigerian KYC workflow via Bytid (BVN and NIN lookups, hosted active liveness sessions, and government-photo face matching; Dojah retained as a selectable fallback adapter).
 - **Dedicated Salary Collection Account:** Post-KYC provisioning of a dedicated HePaid NGN virtual collection account, account refresh, and manual **"Check for Deposits"** polling reconciliation.
 - **Destinations & Split Rules:** Create and manage internal goal **Wallets** and external **Beneficiaries** (available immediately after email verification), configure priority-ordered fixed or percentage **Split Rules**, and configure an estimated monthly salary profile.
 - **Read-Only Allocation Preview:** Simulate split distributions against an explicit amount or expected monthly salary without mutating any financial state.
@@ -44,7 +44,7 @@ Many salaried earners in Nigeria receive a single monthly salary credit and must
 | **Backend API** | Node.js 22, Express 4, TypeScript, Zod | REST API (`/api/v1/*`), validation, session/CSRF/rate-limit middleware, provider adapters, webhook handlers |
 | **Database & ORM** | PostgreSQL (Supabase), Drizzle ORM, `pg` | Relational persistence, strict integer minor-unit accounting (`bigint`), PostgreSQL Row Level Security (RLS), versioned SQL migrations |
 | **Authentication** | Custom PostgreSQL HttpOnly sessions + Firebase Auth / Firebase Admin SDK | Email/password auth with salted scrypt hashes and session cookies, plus verified Google OAuth ID-token sync |
-| **KYC Provider** | Bytid API (primary), Dojah API (fallback adapter) | Nigerian identity lookup (BVN/NIN/Passport), hosted active liveness, government-photo face matching |
+| **KYC Provider** | Bytid API (primary sandbox), Dojah API (fallback adapter) | Nigerian identity lookup (BVN/NIN), hosted active liveness, government-photo face matching (`PAYSPLIT_APP_MODE=sandbox`) |
 | **Payment Provider** | HePaid Product API (sandbox) | Dedicated NGN virtual salary accounts, transaction polling/reconciliation, signed webhooks, bank resolution, sandbox transfers |
 | **Transactional Email** | Nodemailer over SMTP (ZeptoMail configured in deployment) | Email verification and password reset emails, with non-production preview fallback |
 | **Hosting & Runtime** | Netlify Hosting + Netlify Functions (`serverless-http` + esbuild) | Static SPA delivery (`dist/`) and serverless Express API (`/.netlify/functions/api`) routed from `/api/*` |
@@ -109,10 +109,9 @@ External Webhooks (HTTPS POST)
 1. **Email Verification:** Required before accessing customer workspace routes or onboarding.
 2. **Profile Basics:** Customer sets operating country (`NG` canonicalized without inferring from phone numbers) and mobile number.
 3. **Identity Verification (Bytid Primary):**
-   - **Step 1 (Identity Lookup):** Nigerian BVN (`POST /v1/identity/bvn`), NIN (`POST /v1/identity/nin`), or Nigerian Passport (`POST /v1/identity/passport`) validated against profile name/DOB.
+   - **Step 1 (Identity Lookup):** Nigerian BVN (`POST /v1/identity/bvn`) or NIN (`POST /v1/identity/nin`) validated against profile name/DOB. (Passport KYC verification is disabled in this Nigerian assessment build; historical passport rows remain readable.)
    - **Step 2 (Hosted Active Liveness):** Launches a Bytid hosted active liveness session (`POST /v1/liveness/sessions`), returns to `/onboarding/kyc?liveness_return=1`, and polls `GET /v1/liveness/sessions/{id}` until passed and usable for face matching.
-   - **Step 3 (Face Match):** Submits `liveness_session_id` + identifier to Bytid's face-match endpoint (`POST /v1/identity/{bvn|nin|passport}/face-match`).
-   - *(Note: International passport document inspection via `/v1/documents/verify` is implemented for non-production sandbox testing only, routes strictly to `PENDING_REVIEW` / `tier_0`, and never unlocks financial activation.)*
+   - **Step 3 (Face Match):** Submits `liveness_session_id` + identifier to Bytid's face-match endpoint (`POST /v1/identity/{bvn|nin}/face-match`).
 4. **Dedicated Salary Account Provisioning:** Once KYC reaches `APPROVED` across identity, liveness, and face match, the customer can provision their dedicated HePaid NGN collection account (`POST /api/v1/salary-account/provision`).
    - *Note:* Internal **Wallets**, **Beneficiaries**, **Split Rules**, and **Allocation Previews** can be created immediately after email verification—KYC approval is specifically required to provision a dedicated HePaid salary collection account and execute financial splits.
 
@@ -136,8 +135,8 @@ External Webhooks (HTTPS POST)
 
 | Provider | Implemented Capabilities | Sandbox / Submission Limitations |
 | :--- | :--- | :--- |
-| **Bytid** | Nigerian BVN, NIN, and Nigerian Passport lookups; hosted active liveness sessions; government-photo face match; signed webhooks; sandbox liveness simulation (`uvk_test_*` in non-production only); sandbox international passport document inspection (`PENDING_REVIEW` only). | Official live Bytid sandbox NIN/BVN test identities are **not** bundled in this repository (automated tests mock HTTP calls). Real personal NIN/BVN data must never be used in tests. Sandbox simulation endpoints are automatically disabled when `NODE_ENV=production`. |
-| **HePaid** | Dedicated virtual account provisioning (`POST /v1/virtual-accounts`), account retrieval, paginated transaction polling/reconciliation, fail-closed HMAC webhook processing (`virtual_account.credited` & `transfer.*`), bank directory, account name resolution, and sandbox transfer initiation. | HePaid's Product API does not expose an inbound sandbox pay-in simulator endpoint. Inbound deposit testing without a real provider transfer therefore relies on PaySplit's internal non-production `sandbox_admin_deposit` tool (which is disabled whenever `NODE_ENV=production` or `HEPAID_ENV=production`). Outbound payouts are sandbox-only (`enforceSandboxOnly`). |
+| **Bytid** | Nigerian BVN and NIN lookups; hosted active liveness sessions; government-photo face match; signed webhooks; sandbox liveness simulation (`uvk_test_*` with `PAYSPLIT_APP_MODE=sandbox`). | Official live Bytid sandbox NIN/BVN test identities are **not** bundled in this repository (automated tests mock HTTP calls). Real personal NIN/BVN data must never be used in tests. Live `uvk_live_*` keys and non-sandbox `PAYSPLIT_APP_MODE` values fail closed, decoupled from `NODE_ENV=production`. |
+| **HePaid** | Dedicated virtual account provisioning (`POST /v1/virtual-accounts`), account retrieval, paginated transaction polling/reconciliation, fail-closed HMAC webhook processing (`virtual_account.credited` & `transfer.*`), bank directory, account name resolution, and sandbox transfer initiation. | Requires explicit `PAYSPLIT_APP_MODE="sandbox"`, explicit `HEPAID_ENV="sandbox"`, an approved HTTPS sandbox `HEPAID_BASE_URL`, and a non-live API key. HePaid's Product API does not expose an inbound sandbox transfer simulator endpoint; PaySplit's internal `sandbox_admin_deposit` tool remains disabled whenever `NODE_ENV=production`, `HEPAID_ENV=production`, or `PAYSPLIT_APP_MODE` is not `sandbox`. |
 | **ZeptoMail / Nodemailer** | Standard SMTP delivery for email verification and password reset messages; non-production console preview fallback when SMTP vars are omitted. | Registration and verification emails are working on Netlify via SMTP. Payment/allocation notification emails (salary credit alerts, split summaries, payout alerts) are not yet implemented (Roadmap Step 5). |
 | **Firebase Auth** | Client Google Sign-In (`firebase/auth`) + server-side ID token verification (`firebase-admin`) synced into PostgreSQL sessions. | Requires `firebase-applet-config.json` (included in Netlify function bundle) and authorized OAuth domains in Firebase Console. |
 
@@ -181,7 +180,8 @@ All secrets are **server-only** (never prefix with `VITE_` and never commit real
 
 ### Core Application
 - `APP_URL` — Public origin URL (e.g., `http://localhost:3000` locally or `https://paysplit-king.netlify.app` on Netlify); used for email links, origin/CSRF validation, and Bytid hosted liveness return URLs.
-- `NODE_ENV` — `development`, `test`, or `production`. Note: `production` disables sandbox simulation tools and enforces strict TLS/SMTP requirements.
+- `NODE_ENV` — Runtime environment (`development`, `test`, or `production`). Netlify runs with `NODE_ENV=production`; this controls runtime transport/SMTP/simulation guards and does **not** activate live KYC/payment providers.
+- `PAYSPLIT_APP_MODE` — **Required** explicit provider operating mode; only `"sandbox"` is permitted in this assessment build (unset, `"production"`, `"live"`, or invalid values fail closed for all Bytid, Dojah, and HePaid operations).
 
 ### PostgreSQL Runtime Connection (Supabase)
 - `PAYSPLIT_DB_PROVIDER` — Set to `supabase` to isolate runtime connections from legacy/platform `SQL_*` variables.
@@ -206,16 +206,17 @@ All secrets are **server-only** (never prefix with `VITE_` and never commit real
 
 ### KYC Verification (Bytid Primary / Dojah Fallback)
 - `KYC_PROVIDER` — `bytid` (default) or `dojah`.
-- `BYTID_API_KEY` — Server API key (`uvk_test_*` for sandbox, `uvk_live_*` for production).
+- `BYTID_API_KEY` — Server API key (`uvk_test_*` required in sandbox mode; live `uvk_live_*` keys are rejected).
 - `BYTID_WEBHOOK_SECRET` — Optional webhook signing secret (polling is primary in sandbox).
 - `KYC_IDENTIFIER_HMAC_SECRET` — Required 32+ character secret for Step 1 -> Step 3 identifier continuity (fails closed if unset).
-- *(Optional Dojah fallback)* `DOJAH_ENV`, `DOJAH_APP_ID`, `DOJAH_PRIVATE_KEY`, `DOJAH_WEBHOOK_SECRET`.
+- *(Optional Dojah fallback)* `DOJAH_ENV` (`sandbox` only), `DOJAH_APP_ID`, `DOJAH_PRIVATE_KEY`, `DOJAH_WEBHOOK_SECRET`.
 
 ### Salary Accounts & Payouts (HePaid)
-- `HEPAID_ENV` — `sandbox` or `production`.
-- `HEPAID_BASE_URL` — HePaid API base URL.
-- `HEPAID_API_KEY` — HePaid Product API secret key.
+- `HEPAID_ENV` — **Required** explicit `"sandbox"` value (`production`/`live`/unset fail closed).
+- `HEPAID_BASE_URL` — Approved HTTPS HePaid sandbox base URL (e.g., `https://hepaid-be-dev-14573850302.europe-west1.run.app`).
+- `HEPAID_API_KEY` — HePaid Product API sandbox secret key (live prefixes fail closed).
 - `HEPAID_WEBHOOK_SECRET` — HePaid webhook signing secret (`whsec_*`); webhook ingestion fails closed if omitted.
+- `PAYOUT_CONFIRMATION_HMAC_SECRET` — **Required** dedicated 32+ character secret for signing 10-minute admin beneficiary bank-verification confirmation tokens (fails closed with `503` if unset or shorter than 32 chars).
 
 ---
 

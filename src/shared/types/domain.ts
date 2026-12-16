@@ -41,6 +41,29 @@ export type BytidDocumentSandboxOutcome =
   | 'other_person'
   | 'face_mismatch';
 
+export type AppModeState = 'sandbox' | 'unconfigured' | 'live' | 'invalid';
+
+export type KycProviderDiagnosticCode =
+  | 'MISSING_BYTID_API_KEY'
+  | 'INVALID_BYTID_API_KEY_FORMAT'
+  | 'BYTID_LIVE_KEY_FORBIDDEN'
+  | 'PAYSPLIT_SANDBOX_MODE_REQUIRED'
+  | 'BYTID_SANDBOX_CONFIGURED'
+  | 'DOJAH_NOT_CONFIGURED'
+  | 'DOJAH_SANDBOX_CONFIGURED'
+  | 'UNSUPPORTED_KYC_PROVIDER';
+
+export type ProviderSandboxDiagnosticCode =
+  | 'PAYSPLIT_SANDBOX_MODE_REQUIRED'
+  | 'PAYSPLIT_LIVE_MODE_FORBIDDEN'
+  | 'HEPAID_ENV_REQUIRED'
+  | 'HEPAID_LIVE_ENV_FORBIDDEN'
+  | 'HEPAID_INVALID_BASE_URL'
+  | 'HEPAID_LIVE_URL_FORBIDDEN'
+  | 'HEPAID_MISSING_CREDENTIALS'
+  | 'HEPAID_LIVE_KEY_FORBIDDEN'
+  | 'HEPAID_SANDBOX_CONFIGURED';
+
 export type SalaryAccountStatus =
   | 'not_provisioned'
   | 'pending_kyc'
@@ -179,6 +202,38 @@ export interface KycLivenessSessionPollDTO {
   summary: string;
 }
 
+export type BytidSandboxScenario =
+  | 'verified_success'
+  | 'verified_alternative'
+  | 'face_match_mismatch'
+  | 'identity_not_found'
+  | 'registry_failure';
+
+export interface KycSandboxFixtureDTO {
+  id: string;
+  label: string;
+  scenario: BytidSandboxScenario;
+  suffix: string;
+  expectedFirstName: string;
+  expectedLastName: string;
+  expectedDisplayName: string;
+  dateOfBirth: string | null;
+  bvnTestNumber: string;
+  ninTestNumber: string;
+  expectedIdentityOutcome: string;
+  expectedFaceMatchOutcome: string;
+  notes: string;
+}
+
+export interface KycSandboxGuideDTO {
+  providerName: 'bytid';
+  defaultFixtureId: string;
+  accountProfileName: string;
+  disclaimer: string;
+  numberGenerationNote: string;
+  fixtures: KycSandboxFixtureDTO[];
+}
+
 export interface KycStatusResponseDTO {
   kyc: KycSummaryDTO;
   onboarding: OnboardingProgressDTO;
@@ -193,7 +248,11 @@ export interface KycStatusResponseDTO {
     supportsSandboxSimulation?: boolean;
     supportsPassportRegistry?: boolean;
     supportsPassportDocumentSandbox?: boolean;
+    diagnosticCode: KycProviderDiagnosticCode;
+    diagnosticMessage: string;
+    appMode: AppModeState;
   };
+  sandboxGuide?: KycSandboxGuideDTO | null;
   auditEvents: KycAuditEventDTO[];
 }
 
@@ -224,6 +283,9 @@ export interface SalaryAccountStatusResponseDTO {
     webhookConfigured: boolean;
     environment: 'sandbox' | 'production';
     missingEnvVars: string[];
+    diagnosticCode?: ProviderSandboxDiagnosticCode;
+    diagnosticMessage?: string;
+    appMode?: AppModeState;
   };
   recentInflows: SalaryInflowDTO[];
 }
@@ -878,6 +940,9 @@ export interface AdminPayoutsOverviewDTO {
     inTransitBalanceMinor: number | null;
     balanceCurrency: string;
     missingEnvVars: string[];
+    diagnosticCode?: ProviderSandboxDiagnosticCode;
+    diagnosticMessage?: string;
+    appMode?: AppModeState;
   };
   migrationRequired: boolean;
   migrationNotice: string | null;

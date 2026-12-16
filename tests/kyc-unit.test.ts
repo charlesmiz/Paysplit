@@ -272,38 +272,57 @@ describe('Dojah Provider Adapter (Isolated Mocked Transport)', () => {
     expect(bvnRes.maskedIdentifier).toBe('*******2222');
     expect(bvnRes.providerReference).toBe('dojah-req-001');
 
-    // 2. Production BVN Validate name mismatch -> REJECTED
-    const providerBvnMismatch = new DojahKycProvider({
+    // 2. Sandbox BVN Validate name mismatch -> REJECTED (and production environment rejected)
+    const prodRejected = new DojahKycProvider({
       appId: 'app_live',
       privateKey: 'sk_live',
       environment: 'production',
+      fetchImpl: async () => makeJsonResponse({ entity: {} }),
+    });
+    await expect(
+      prodRejected.verifyIdentity({
+        profileId: 'p1',
+        identityType: 'BVN',
+        identityNumber: '22222222222',
+        expectedFirstName: 'Adaeze',
+        expectedLastName: 'Okafor',
+      }),
+    ).rejects.toMatchObject({
+      code: 'SANDBOX_ONLY_ENFORCED',
+      statusCode: 403,
+    });
+
+    const providerBvnRejected = new DojahKycProvider({
+      appId: 'app_test',
+      privateKey: 'sk_test',
+      environment: 'sandbox',
       fetchImpl: async () =>
         makeJsonResponse({
           entity: {
-            bvn: { value: '2*****22222', status: true },
+            bvn: { value: '2*****22222', status: false },
             first_name: { confidence_value: 12, status: false },
             last_name: { confidence_value: 10, status: false },
           },
         }),
     });
-    const bvnMismatchRes = await providerBvnMismatch.verifyIdentity({
+    const bvnRejectedRes = await providerBvnRejected.verifyIdentity({
       profileId: 'p1',
       identityType: 'BVN',
       identityNumber: '22222222222',
       expectedFirstName: 'Adaeze',
       expectedLastName: 'Okafor',
     });
-    expect(bvnMismatchRes.identityStatus).toBe('REJECTED');
-    expect(bvnMismatchRes.failureCode).toBe('NAME_MISMATCH');
+    expect(bvnRejectedRes.identityStatus).toBe('REJECTED');
+    expect(bvnRejectedRes.failureCode).toBe('IDENTITY_NOT_FOUND');
 
-    // 3. Production NIN name mismatch -> REJECTED
+    // 3. Sandbox NIN name mismatch -> REJECTED
     const providerNinMismatch = new DojahKycProvider({
-      appId: 'app_live',
-      privateKey: 'sk_live',
-      environment: 'production',
+      appId: 'app_test',
+      privateKey: 'sk_test',
+      environment: 'sandbox',
       fetchImpl: async () =>
         makeJsonResponse({
-          entity: { firstname: 'CHIDI', surname: 'NWOSU' },
+          entity: { firstname: 'CHIDI' },
         }),
     });
     const ninMismatchRes = await providerNinMismatch.verifyIdentity({

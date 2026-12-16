@@ -9,6 +9,7 @@ import {
   rateLimitBuckets,
   salaryCollectionAccounts,
 } from '../../db/schema.ts';
+import { resolveAppMode } from '../../lib/security/app-mode.ts';
 import { redactSensitiveText } from '../../lib/security/redaction.ts';
 import type {
   AccountReconciliationResultDTO,
@@ -181,23 +182,49 @@ async function persistReconciliationAnomaly(params: {
 
 /**
  * Verifies HePaid product identity, key kind (`Secret`), and configured mode
- * (`Test` in sandbox, `Live` in production) outside any DB transaction.
+ * (`Test` sandbox only in this assessment build) outside any DB transaction.
  */
 async function verifyProviderProductAndMode(
   provider: SalaryCollectionProvider,
 ): Promise<ProviderProductAuthInfo | null> {
-  if (!provider.isConfigured()) {
+  const appModeResolution = resolveAppMode();
+  if (!appModeResolution.ok) {
     throw new SalaryAccountServiceError(
-      'HePaid salary collection provider is not configured on this server. Configure HEPAID_BASE_URL and HEPAID_API_KEY in server environment variables.',
-      503,
-      'PROVIDER_NOT_CONFIGURED',
+      appModeResolution.message,
+      403,
+      'SANDBOX_ONLY_ENFORCED',
       false,
     );
   }
 
   const configStatus = provider.getConfigurationStatus();
-  const expectedMode: 'Test' | 'Live' =
-    configStatus.environment === 'production' ? 'Live' : 'Test';
+  if (configStatus.environment !== 'sandbox') {
+    throw new SalaryAccountServiceError(
+      configStatus.diagnosticMessage ??
+        'Production HePaid mode is blocked in this sandbox-only assessment build.',
+      403,
+      'SANDBOX_ONLY_ENFORCED',
+      false,
+    );
+  }
+
+  if (!provider.isConfigured()) {
+    throw new SalaryAccountServiceError(
+      configStatus.diagnosticMessage ??
+        'HePaid salary collection provider is not configured on this server. Configure HEPAID_BASE_URL and HEPAID_API_KEY in server environment variables.',
+      configStatus.diagnosticCode &&
+        configStatus.diagnosticCode !== 'HEPAID_MISSING_CREDENTIALS'
+        ? 403
+        : 503,
+      configStatus.diagnosticCode &&
+        configStatus.diagnosticCode !== 'HEPAID_MISSING_CREDENTIALS'
+        ? 'SANDBOX_ONLY_ENFORCED'
+        : 'PROVIDER_NOT_CONFIGURED',
+      false,
+    );
+  }
+
+  const expectedMode: 'Test' = 'Test';
 
   if (!provider.verifyProductAuth) {
     return null;
@@ -229,9 +256,9 @@ async function verifyProviderProductAndMode(
 
   if (productAuth.mode !== expectedMode) {
     throw new SalaryAccountServiceError(
-      `Provider mode mismatch: server is configured for ${configStatus.environment} (${expectedMode} mode), but provider authenticated in ${productAuth.mode} mode.`,
-      503,
-      'PROVIDER_MODE_MISMATCH',
+      `Provider mode mismatch: PaySplit operates strictly in sandbox (Test mode), but provider authenticated in ${productAuth.mode} mode.`,
+      403,
+      'SANDBOX_ONLY_ENFORCED',
       false,
     );
   }
@@ -521,13 +548,7 @@ async function reconcileSingleAccountRecord(
     let nonCreditIgnoredCount = 0;
     const recordedInflowIds: string[] = [];
 
-    const expectedMode =
-      productAuth?.mode ??
-      (account.providerMode === 'Live'
-        ? 'Live'
-        : account.providerMode === 'Test'
-          ? 'Test'
-          : null);
+    const expectedMode: 'Test' = 'Test';
     const expectedProductId =
       productAuth?.productId ?? account.providerProductId ?? null;
 

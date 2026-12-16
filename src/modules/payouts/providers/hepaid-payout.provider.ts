@@ -1,13 +1,23 @@
 import crypto from 'node:crypto';
 import {
+  normalizeEnvValue,
+  resolveAppMode,
+  type AppModeResolution,
+} from '../../../lib/security/app-mode.ts';
+import {
   maskIdentityNumber,
   redactSensitiveText,
 } from '../../../lib/security/redaction.ts';
-import type { PayoutBankOptionDTO } from '../../../shared/types/domain.ts';
+import type {
+  PayoutBankOptionDTO,
+  ProviderSandboxDiagnosticCode,
+} from '../../../shared/types/domain.ts';
 import {
+  hasHePaidLiveKeyPrefix,
   HEPAID_WEBHOOK_TOLERANCE_SECONDS,
   normalizeHePaidBaseUrl,
   parseHePaidSignatureHeader,
+  validateHePaidSandboxBaseUrl,
 } from '../../salary-accounts/providers/hepaid.provider.ts';
 import {
   PayoutProviderError,
@@ -26,7 +36,8 @@ export interface HePaidPayoutProviderOptions {
   webhookSecret?: string;
   baseUrl?: string;
   environment?: 'sandbox' | 'production';
-  /** Batch 3C is strictly sandbox-only by default. */
+  appMode?: string;
+  /** Batch 3C / Batch A is strictly sandbox-only. */
   enforceSandboxOnly?: boolean;
   timeoutMs?: number;
   maxGetRetries?: number;
@@ -157,29 +168,73 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
     baseUrl: string;
     environment: 'sandbox' | 'production';
     rawEnv: string;
+    appModeResolution: AppModeResolution;
+    liveKey: boolean;
+    baseUrlValidation: ReturnType<typeof validateHePaidSandboxBaseUrl>;
+    diagnosticCode: ProviderSandboxDiagnosticCode;
+    diagnosticMessage: string;
+    configured: boolean;
   } {
-    const apiKey = (
-      this.explicitOptions.apiKey ??
-      process.env['HEPAID_API_KEY'] ??
-      ''
-    ).trim();
-    const webhookSecret = (
-      this.explicitOptions.webhookSecret ??
-      process.env['HEPAID_WEBHOOK_SECRET'] ??
-      ''
-    ).trim();
-    const baseUrlRaw =
-      this.explicitOptions.baseUrl ?? process.env['HEPAID_BASE_URL'] ?? '';
-    const baseUrl = normalizeHePaidBaseUrl(baseUrlRaw);
-    const rawEnv = (
-      this.explicitOptions.environment ??
-      process.env['HEPAID_ENV'] ??
-      'sandbox'
-    )
-      .trim()
-      .toLowerCase();
+    const apiKey = normalizeEnvValue(
+      this.explicitOptions.apiKey ?? process.env['HEPAID_API_KEY'],
+    );
+    const webhookSecret = normalizeEnvValue(
+      this.explicitOptions.webhookSecret ?? process.env['HEPAID_WEBHOOK_SECRET'],
+    );
+    const baseUrl = normalizeHePaidBaseUrl(
+      this.explicitOptions.baseUrl ?? process.env['HEPAID_BASE_URL'] ?? '',
+    );
+    const rawEnv = normalizeEnvValue(
+      this.explicitOptions.environment ?? process.env['HEPAID_ENV'],
+    ).toLowerCase();
     const environment: 'sandbox' | 'production' =
       rawEnv === 'production' || rawEnv === 'live' ? 'production' : 'sandbox';
+    const appModeResolution = resolveAppMode(this.explicitOptions.appMode);
+    const liveKey =
+      Boolean(apiKey) &&
+      (hasHePaidLiveKeyPrefix(apiKey) ||
+        LIVE_KEY_PREFIXES.some((prefix) =>
+          apiKey.toLowerCase().startsWith(prefix),
+        ));
+    const baseUrlValidation = validateHePaidSandboxBaseUrl(baseUrl);
+
+    let diagnosticCode: ProviderSandboxDiagnosticCode;
+    let diagnosticMessage: string;
+
+    if (appModeResolution.mode === 'live') {
+      diagnosticCode = 'PAYSPLIT_LIVE_MODE_FORBIDDEN';
+      diagnosticMessage = appModeResolution.message;
+    } else if (!appModeResolution.ok) {
+      diagnosticCode = 'PAYSPLIT_SANDBOX_MODE_REQUIRED';
+      diagnosticMessage = appModeResolution.message;
+    } else if (rawEnv === 'production' || rawEnv === 'live') {
+      diagnosticCode = 'HEPAID_LIVE_ENV_FORBIDDEN';
+      diagnosticMessage =
+        'Production payouts are blocked in this sandbox-only assessment build. Set HEPAID_ENV="sandbox".';
+    } else if (rawEnv !== 'sandbox') {
+      diagnosticCode = 'HEPAID_ENV_REQUIRED';
+      diagnosticMessage =
+        'HEPAID_ENV must be explicitly set to "sandbox" before sandbox payouts can run.';
+    } else if (liveKey) {
+      diagnosticCode = 'HEPAID_LIVE_KEY_FORBIDDEN';
+      diagnosticMessage =
+        'Live HePaid API keys are blocked in this sandbox-only assessment build.';
+    } else if (!apiKey || !baseUrl) {
+      diagnosticCode = 'HEPAID_MISSING_CREDENTIALS';
+      diagnosticMessage =
+        'HePaid payout provider is not configured on this server. Set HEPAID_BASE_URL and HEPAID_API_KEY in server secrets.';
+    } else if (!baseUrlValidation.valid) {
+      diagnosticCode = baseUrlValidation.code;
+      diagnosticMessage = baseUrlValidation.message;
+    } else {
+      diagnosticCode = 'HEPAID_SANDBOX_CONFIGURED';
+      diagnosticMessage =
+        'HePaid sandbox payout provider is configured and ready.';
+    }
+
+    const configured =
+      diagnosticCode === 'HEPAID_SANDBOX_CONFIGURED' &&
+      this.enforceSandboxOnly;
 
     return {
       apiKey,
@@ -187,26 +242,17 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
       baseUrl,
       environment,
       rawEnv,
+      appModeResolution,
+      liveKey,
+      baseUrlValidation,
+      diagnosticCode,
+      diagnosticMessage,
+      configured,
     };
   }
 
   public isConfigured(): boolean {
-    const cfg = this.getConfig();
-    if (!cfg.apiKey || !cfg.baseUrl) return false;
-    if (this.enforceSandboxOnly && this.isLiveConfig(cfg)) return false;
-    return true;
-  }
-
-  private isLiveConfig(cfg: {
-    apiKey: string;
-    environment: 'sandbox' | 'production';
-    rawEnv: string;
-  }): boolean {
-    if (cfg.environment === 'production' || cfg.rawEnv === 'live') {
-      return true;
-    }
-    const lowerKey = cfg.apiKey.toLowerCase();
-    return LIVE_KEY_PREFIXES.some((prefix) => lowerKey.startsWith(prefix));
+    return this.getConfig().configured;
   }
 
   public getConfigurationStatus(): PayoutProviderConfigStatus {
@@ -215,14 +261,23 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
     if (!cfg.baseUrl) missingEnvVars.push('HEPAID_BASE_URL');
     if (!cfg.apiKey) missingEnvVars.push('HEPAID_API_KEY');
     if (!cfg.webhookSecret) missingEnvVars.push('HEPAID_WEBHOOK_SECRET');
+    if (cfg.appModeResolution.mode === 'missing') {
+      missingEnvVars.push('PAYSPLIT_APP_MODE');
+    }
+    if (!cfg.rawEnv) {
+      missingEnvVars.push('HEPAID_ENV');
+    }
 
     return {
       providerName: this.providerName,
-      configured: this.isConfigured(),
+      configured: cfg.configured,
       webhookConfigured: Boolean(cfg.webhookSecret),
       environment: cfg.environment,
       sandboxOnlyEnforced: this.enforceSandboxOnly,
       missingEnvVars,
+      diagnosticCode: cfg.diagnosticCode,
+      diagnosticMessage: cfg.diagnosticMessage,
+      appMode: cfg.appModeResolution.appMode,
     };
   }
 
@@ -230,6 +285,22 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
     HePaidPayoutProvider['getConfig']
   > {
     const cfg = this.getConfig();
+    if (
+      cfg.appModeResolution.mode === 'live' ||
+      cfg.rawEnv === 'production' ||
+      cfg.rawEnv === 'live' ||
+      cfg.liveKey ||
+      (Boolean(cfg.baseUrl) && !cfg.baseUrlValidation.valid)
+    ) {
+      throw new PayoutProviderError(
+        cfg.diagnosticMessage,
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+        false,
+      );
+    }
+
     if (!cfg.apiKey || !cfg.baseUrl) {
       throw new PayoutProviderError(
         'HePaid payout provider is not configured on this server. Set HEPAID_BASE_URL and HEPAID_API_KEY in server secrets.',
@@ -239,15 +310,17 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
         false,
       );
     }
-    if (this.enforceSandboxOnly && this.isLiveConfig(cfg)) {
+
+    if (!cfg.appModeResolution.ok || cfg.rawEnv !== 'sandbox') {
       throw new PayoutProviderError(
-        'Production payouts are blocked. Batch 3C only permits HePaid sandbox/test credentials and endpoints.',
+        cfg.diagnosticMessage,
         'SANDBOX_ONLY_ENFORCED',
         403,
         false,
         false,
       );
     }
+
     return cfg;
   }
 
@@ -653,6 +726,16 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
     }
 
     const rec = data as Record<string, unknown>;
+    const resolvedMode = normalizeMode(rec['mode']);
+    if (resolvedMode === 'Live') {
+      throw new PayoutProviderError(
+        'HePaid returned a Live-mode bank verification response while sandbox-only mode is enforced.',
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+        false,
+      );
+    }
     const accountName =
       typeof rec['accountName'] === 'string' ? rec['accountName'].trim() : '';
     if (!accountName) {
@@ -712,6 +795,9 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
       const mode = normalizeMode(rec['mode']);
       const availableMinor = parseIntegerMinor(rec['available']);
       const inTransitMinor = parseIntegerMinor(rec['inTransit']) ?? 0;
+      if (this.enforceSandboxOnly && mode !== 'Test') {
+        continue;
+      }
       if (currency && mode && availableMinor !== null) {
         results.push({
           currency,
@@ -854,7 +940,17 @@ export class HePaidPayoutProvider implements ExternalPayoutProvider {
     headers: Record<string, string | string[] | undefined>,
     nowMs: number = Date.now(),
   ): Promise<NormalizedTransferWebhookEvent | null> {
-    const { webhookSecret } = this.getConfig();
+    const cfg = this.getConfig();
+    if (!cfg.appModeResolution.ok || cfg.rawEnv !== 'sandbox' || cfg.liveKey) {
+      throw new PayoutProviderError(
+        cfg.diagnosticMessage,
+        'SANDBOX_ONLY_ENFORCED',
+        403,
+        false,
+        false,
+      );
+    }
+    const { webhookSecret } = cfg;
     if (!webhookSecret) {
       throw new PayoutProviderError(
         'HePaid webhook secret is not configured on this server.',

@@ -247,47 +247,54 @@ describe('Batch 1 — Bytid International Passport Document Inspection Sandbox (
     },
   );
 
-  it('blocks sandbox_outcome with 403 SANDBOX_SIMULATION_FORBIDDEN in production or with live Bytid keys', async () => {
-    const liveProvider = new BytidKycProvider({
-      apiKey: TEST_BYTID_LIVE_KEY,
-      fetchImpl: vi.fn() as unknown as typeof fetch,
-    });
+  it('blocks sandbox_outcome with 403 SANDBOX_SIMULATION_FORBIDDEN outside PAYSPLIT_APP_MODE=sandbox or with live Bytid keys', async () => {
+    const prevAppMode = process.env['PAYSPLIT_APP_MODE'];
+    try {
+      const liveProvider = new BytidKycProvider({
+        apiKey: TEST_BYTID_LIVE_KEY,
+        fetchImpl: vi.fn() as unknown as typeof fetch,
+      });
 
-    await expect(
-      liveProvider.verifyIdentity({
-        profileId: 'prof_live_1',
-        identityType: 'PASSPORT',
-        passportMode: 'document_inspection',
-        documentImageBase64: SAMPLE_PASSPORT_DATA_URI,
-        sandboxOutcome: 'verified',
-        expectedFirstName: 'Ada',
-        expectedLastName: 'Okafor',
-      }),
-    ).rejects.toMatchObject({
-      code: 'SANDBOX_SIMULATION_FORBIDDEN',
-      statusCode: 403,
-    });
+      await expect(
+        liveProvider.verifyIdentity({
+          profileId: 'prof_live_1',
+          identityType: 'PASSPORT',
+          passportMode: 'document_inspection',
+          documentImageBase64: SAMPLE_PASSPORT_DATA_URI,
+          sandboxOutcome: 'verified',
+          expectedFirstName: 'Ada',
+          expectedLastName: 'Okafor',
+        }),
+      ).rejects.toMatchObject({
+        code: 'SANDBOX_ONLY_ENFORCED',
+        statusCode: 403,
+      });
 
-    process.env['NODE_ENV'] = 'production';
-    const sandboxKeyInProd = new BytidKycProvider({
-      apiKey: TEST_BYTID_SANDBOX_KEY,
-      fetchImpl: vi.fn() as unknown as typeof fetch,
-    });
+      process.env['NODE_ENV'] = 'production';
+      process.env['PAYSPLIT_APP_MODE'] = 'production';
+      const sandboxKeyInLiveAppMode = new BytidKycProvider({
+        apiKey: TEST_BYTID_SANDBOX_KEY,
+        fetchImpl: vi.fn() as unknown as typeof fetch,
+      });
 
-    await expect(
-      sandboxKeyInProd.verifyIdentity({
-        profileId: 'prof_prod_1',
-        identityType: 'PASSPORT',
-        passportMode: 'document_inspection',
-        documentImageBase64: SAMPLE_PASSPORT_DATA_URI,
-        sandboxOutcome: 'verified',
-        expectedFirstName: 'Ada',
-        expectedLastName: 'Okafor',
-      }),
-    ).rejects.toMatchObject({
-      code: 'SANDBOX_SIMULATION_FORBIDDEN',
-      statusCode: 403,
-    });
+      await expect(
+        sandboxKeyInLiveAppMode.verifyIdentity({
+          profileId: 'prof_prod_1',
+          identityType: 'PASSPORT',
+          passportMode: 'document_inspection',
+          documentImageBase64: SAMPLE_PASSPORT_DATA_URI,
+          sandboxOutcome: 'verified',
+          expectedFirstName: 'Ada',
+          expectedLastName: 'Okafor',
+        }),
+      ).rejects.toMatchObject({
+        code: 'SANDBOX_ONLY_ENFORCED',
+        statusCode: 403,
+      });
+    } finally {
+      if (prevAppMode === undefined) delete process.env['PAYSPLIT_APP_MODE'];
+      else process.env['PAYSPLIT_APP_MODE'] = prevAppMode;
+    }
   });
 });
 
@@ -296,6 +303,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
   const app = createExpressApp();
   const savedEnv = {
     NODE_ENV: process.env['NODE_ENV'],
+    PAYSPLIT_APP_MODE: process.env['PAYSPLIT_APP_MODE'],
     HEPAID_ENV: process.env['HEPAID_ENV'],
     APP_URL: process.env['APP_URL'],
     KYC_IDENTIFIER_HMAC_SECRET: process.env['KYC_IDENTIFIER_HMAC_SECRET'],
@@ -303,6 +311,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
 
   beforeAll(async () => {
     process.env['NODE_ENV'] = 'test';
+    process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
     process.env['HEPAID_ENV'] = 'sandbox';
     process.env['APP_URL'] = 'http://localhost:3000';
     process.env['KYC_IDENTIFIER_HMAC_SECRET'] =
@@ -315,6 +324,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     resetKycVerificationProvider();
     resetSalaryCollectionProvider();
     process.env['NODE_ENV'] = 'test';
+    process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
     process.env['HEPAID_ENV'] = 'sandbox';
   });
 
@@ -445,26 +455,30 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     return { providerReference, accountNumber };
   }
 
-  it('recovers non-NG country via PATCH /api/v1/profile ("Nigeria" -> "NG") and completes Nigerian Passport KYC via /v1/identity/passport', async () => {
+  it('recovers non-NG country via PATCH /api/v1/profile ("Nigeria" -> "NG") and completes BVN KYC while rejecting PASSPORT', async () => {
     const { profileId, sessionToken } = await registerAndVerifyUser({
       firstName: 'Ada',
       lastName: 'Okafor',
-      email: 'ada.passport@batch1.paysplit.test',
+      email: 'ada.bvn.recovery@batch1.paysplit.test',
     });
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === 'https://api.bytid.com/v1/identity/passport') {
+      if (
+        url === 'https://api.bytid.com/v1/identity/bvn' ||
+        url === 'https://api.bytid.com/v1/identity/bvn/face-match'
+      ) {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        expect(body['id_number']).toBe('A00000001');
-        expect(body['last_name']).toBe('Okafor');
-        const hasLiveness = typeof body['liveness_session_id'] === 'string';
+        expect(body['bvn'] ?? body['id_number']).toBe('22234567891');
+        const hasLiveness =
+          url.endsWith('/face-match') ||
+          typeof body['liveness_session_id'] === 'string';
         return jsonResponse({
           success: true,
           data: {
             id: hasLiveness
-              ? 'ver_ng_passport_face_01'
-              : 'ver_ng_passport_id_01',
+              ? 'ver_ng_bvn_face_01'
+              : 'ver_ng_bvn_id_01',
             status: 'verified',
             field_matches: {
               first_name: true,
@@ -486,20 +500,20 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
         return jsonResponse({
           success: true,
           data: {
-            id: 'live_sess_passport_001',
-            session_id: 'live_sess_passport_001',
-            url: 'https://liveness.bytid.com/s/live_sess_passport_001',
+            id: 'live_sess_bvn_001',
+            session_id: 'live_sess_bvn_001',
+            url: 'https://liveness.bytid.com/s/live_sess_bvn_001',
             status: 'pending',
             usable_for_face_match: false,
           },
         });
       }
-      if (url === 'https://api.bytid.com/v1/liveness/sessions/live_sess_passport_001') {
+      if (url === 'https://api.bytid.com/v1/liveness/sessions/live_sess_bvn_001') {
         return jsonResponse({
           success: true,
           data: {
-            id: 'live_sess_passport_001',
-            session_id: 'live_sess_passport_001',
+            id: 'live_sess_bvn_001',
+            session_id: 'live_sess_bvn_001',
             status: 'passed',
             usable_for_face_match: true,
             score: 98.5,
@@ -516,20 +530,19 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
       }),
     );
 
-    // Initially profile basics not saved -> blocked with PROFILE_BASICS_REQUIRED
+    // Initially profile basics not saved -> BVN blocked with PROFILE_BASICS_REQUIRED
     const blockedUnsetRes = await request(app)
       .post('/api/v1/kyc/identity/verify')
       .set('Authorization', `Bearer ${sessionToken}`)
       .set('X-Requested-With', 'PaySplitClient')
       .send({
-        identityType: 'PASSPORT',
-        passportMode: 'nigerian_registry',
-        identityNumber: 'A00000001',
+        identityType: 'BVN',
+        identityNumber: '22234567891',
       });
     expect(blockedUnsetRes.status).toBe(400);
     expect(blockedUnsetRes.body.code).toBe('PROFILE_BASICS_REQUIRED');
 
-    // Save non-Nigerian country first -> Nigerian passport registry check blocked with UNSUPPORTED_KYC_REGION
+    // Save non-Nigerian country first -> Nigerian BVN blocked with UNSUPPORTED_KYC_REGION
     await request(app)
       .post('/api/v1/onboarding/profile-basics')
       .set('Authorization', `Bearer ${sessionToken}`)
@@ -544,9 +557,8 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
       .set('Authorization', `Bearer ${sessionToken}`)
       .set('X-Requested-With', 'PaySplitClient')
       .send({
-        identityType: 'PASSPORT',
-        passportMode: 'nigerian_registry',
-        identityNumber: 'A00000001',
+        identityType: 'BVN',
+        identityNumber: '22234567891',
       });
     expect(blockedGbRes.status).toBe(400);
     expect(blockedGbRes.body.code).toBe('UNSUPPORTED_KYC_REGION');
@@ -566,8 +578,8 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     expect(patchRes.body.data.profile.countryCode).toBe('NG');
     expect(patchRes.body.data.onboarding.profileBasicsCompleted).toBe(true);
 
-    // Step 1: Verify Nigerian International Passport
-    const idRes = await request(app)
+    // Passport KYC disabled in Nigerian BVN/NIN sandbox build
+    const passportDisabledRes = await request(app)
       .post('/api/v1/kyc/identity/verify')
       .set('Authorization', `Bearer ${sessionToken}`)
       .set('X-Requested-With', 'PaySplitClient')
@@ -576,10 +588,25 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
         passportMode: 'nigerian_registry',
         identityNumber: 'A00000001',
       });
+    expect(passportDisabledRes.status).toBe(400);
+    expect(passportDisabledRes.body.code).toBe('VALIDATION_ERROR');
+    expect(JSON.stringify(passportDisabledRes.body)).toContain(
+      'Passport verification is disabled',
+    );
+
+    // Step 1: Verify Nigerian BVN
+    const idRes = await request(app)
+      .post('/api/v1/kyc/identity/verify')
+      .set('Authorization', `Bearer ${sessionToken}`)
+      .set('X-Requested-With', 'PaySplitClient')
+      .send({
+        identityType: 'BVN',
+        identityNumber: '22234567891',
+      });
     expect(idRes.status).toBe(200);
-    expect(idRes.body.data.kyc.identityType).toBe('PASSPORT');
+    expect(idRes.body.data.kyc.identityType).toBe('BVN');
     expect(idRes.body.data.kyc.identityStatus).toBe('APPROVED');
-    expect(idRes.body.data.kyc.identityMaskedValue).toBe('*******0001');
+    expect(idRes.body.data.kyc.identityMaskedValue).toBe('*******7891');
 
     // Step 2: Start hosted liveness
     const startLiveRes = await request(app)
@@ -589,7 +616,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
       .send({});
     expect(startLiveRes.status).toBe(200);
     expect(startLiveRes.body.livenessSession.sessionId).toBe(
-      'live_sess_passport_001',
+      'live_sess_bvn_001',
     );
 
     // Poll liveness session (simulating return to /onboarding/kyc?liveness_return=1)
@@ -600,14 +627,14 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     expect(pollRes.body.session.sessionStatus).toBe('passed');
     expect(pollRes.body.session.usableForFaceMatch).toBe(true);
 
-    // Step 3: Submit face match with passport number continuity
+    // Step 3: Submit face match with BVN number continuity
     const submitRes = await request(app)
       .post('/api/v1/kyc/liveness/submit')
       .set('Authorization', `Bearer ${sessionToken}`)
       .set('X-Requested-With', 'PaySplitClient')
       .send({
-        identityNumber: 'A00000001',
-        livenessSessionId: 'live_sess_passport_001',
+        identityNumber: '22234567891',
+        livenessSessionId: 'live_sess_bvn_001',
       });
     expect(submitRes.status).toBe(200);
     expect(submitRes.body.data.kyc.overallStatus).toBe('APPROVED');
@@ -619,18 +646,18 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
       'salary_account_not_provisioned',
     ]);
 
-    // Verify raw passport number is NOT persisted in kyc_verifications
+    // Verify raw BVN is NOT persisted in kyc_verifications
     await withSystemAuthDbContext(async (tx) => {
       const [row] = await tx
         .select()
         .from(kycVerifications)
         .where(eq(kycVerifications.profileId, profileId));
-      expect(row?.identityMaskedValue).toBe('*******0001');
-      expect(JSON.stringify(row)).not.toContain('A00000001');
+      expect(row?.identityMaskedValue).toBe('*******7891');
+      expect(JSON.stringify(row)).not.toContain('22234567891');
     });
   });
 
-  it('routes International Passport Document Inspection (Bytid /v1/documents/verify) strictly to PENDING_REVIEW/tier_0 and never unlocks NGN salary account', async () => {
+  it('rejects PASSPORT document inspection and blocks non-NG profiles from unlocking NGN salary account', async () => {
     const { sessionToken } = await registerAndVerifyUser({
       firstName: 'Claire',
       lastName: 'Bennett',
@@ -649,51 +676,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     expect(basicsRes.status).toBe(200);
     expect(basicsRes.body.data.profile.countryCode).toBe('GB');
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url === 'https://api.bytid.com/v1/documents/verify') {
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        expect(body['verify_with_registry']).toBe(false);
-        expect(body['document_type']).toBe('passport');
-        return jsonResponse({
-          success: true,
-          data: {
-            id: 'doc_intl_check_001',
-            status: 'verified',
-            extracted_data: { document_number: 'P12345678' },
-            ...(body['liveness_session_id']
-              ? { face_match: { matched: true, confidence: 96.2 } }
-              : {}),
-          },
-        });
-      }
-      if (url === 'https://api.bytid.com/v1/liveness/sessions') {
-        return jsonResponse({
-          success: true,
-          data: {
-            id: 'live_sess_intl_001',
-            session_id: 'live_sess_intl_001',
-            url: 'https://liveness.bytid.com/s/live_sess_intl_001',
-            status: 'pending',
-            usable_for_face_match: false,
-          },
-        });
-      }
-      if (url === 'https://api.bytid.com/v1/liveness/sessions/live_sess_intl_001') {
-        return jsonResponse({
-          success: true,
-          data: {
-            id: 'live_sess_intl_001',
-            session_id: 'live_sess_intl_001',
-            status: 'passed',
-            usable_for_face_match: true,
-            score: 97.0,
-          },
-        });
-      }
-      throw new Error(`Unexpected Bytid URL: ${url}`);
-    });
-
+    const fetchMock = vi.fn();
     setKycVerificationProvider(
       new BytidKycProvider({
         apiKey: TEST_BYTID_SANDBOX_KEY,
@@ -711,46 +694,14 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
         documentImageBase64: SAMPLE_PASSPORT_DATA_URI,
         sandboxOutcome: 'verified',
       });
-    expect(step1.status).toBe(200);
-    expect(step1.body.data.kyc.identityStatus).toBe('APPROVED');
+    expect(step1.status).toBe(400);
+    expect(step1.body.code).toBe('VALIDATION_ERROR');
+    expect(JSON.stringify(step1.body)).toContain(
+      'Passport verification is disabled',
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
 
-    // Attempt to bypass liveness submission before starting a liveness session -> must fail!
-    const bypassRes = await request(app)
-      .post('/api/v1/kyc/liveness/submit')
-      .set('Authorization', `Bearer ${sessionToken}`)
-      .set('X-Requested-With', 'PaySplitClient')
-      .send({
-        documentImageBase64: SAMPLE_PASSPORT_DATA_URI,
-        sandboxOutcome: 'verified',
-      });
-    expect(bypassRes.status).toBe(400);
-
-    await request(app)
-      .post('/api/v1/kyc/liveness/start')
-      .set('Authorization', `Bearer ${sessionToken}`)
-      .set('X-Requested-With', 'PaySplitClient')
-      .send({});
-
-    await request(app)
-      .get('/api/v1/kyc/liveness/session')
-      .set('Authorization', `Bearer ${sessionToken}`);
-
-    const step3 = await request(app)
-      .post('/api/v1/kyc/liveness/submit')
-      .set('Authorization', `Bearer ${sessionToken}`)
-      .set('X-Requested-With', 'PaySplitClient')
-      .send({
-        documentImageBase64: SAMPLE_PASSPORT_DATA_URI,
-        sandboxOutcome: 'verified',
-        livenessSessionId: 'live_sess_intl_001',
-      });
-    expect(step3.status).toBe(200);
-    // CRITICAL: Must NEVER be marked registry-verified APPROVED!
-    expect(step3.body.data.kyc.overallStatus).toBe('PENDING_REVIEW');
-    expect(step3.body.data.kyc.tier).toBe('tier_0');
-    expect(step3.body.data.financialEligibility.isEligible).toBe(false);
-
-    // Salary account provisioning must remain blocked
+    // Non-NG profile also cannot provision NGN salary account
     const provRes = await request(app)
       .post('/api/v1/salary-account/provision')
       .set('Authorization', `Bearer ${sessionToken}`)

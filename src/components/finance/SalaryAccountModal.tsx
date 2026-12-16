@@ -227,9 +227,9 @@ export function SalaryAccountModal({
           {!kycApproved && (
             <AlertBanner tone="warning" title="KYC Verification Required First">
               <p>
-                Pass Nigerian BVN, NIN, or Nigerian Passport verification,
-                biometric liveness, and face matching before PaySplit can issue
-                your dedicated HePaid collection account.
+                Pass Nigerian BVN or NIN verification, biometric liveness, and
+                face matching before PaySplit can issue your dedicated HePaid
+                sandbox collection account.
               </p>
               <Button
                 size="sm"
@@ -250,15 +250,20 @@ export function SalaryAccountModal({
             account.status !== 'active' && (
               <AlertBanner
                 tone="warning"
-                title="HePaid Provider Credentials Not Configured"
+                title="HePaid Sandbox Provider Not Configured"
               >
                 <p>
-                  This server is missing required HePaid environment variables:{' '}
-                  <span className="font-mono font-semibold">
-                    {statusData.provider.missingEnvVars.join(', ')}
-                  </span>
-                  . Configure them on the server to provision live dedicated
-                  virtual accounts.
+                  {statusData.provider.diagnosticMessage ?? (
+                    <>
+                      This server is missing required HePaid environment
+                      variables:{' '}
+                      <span className="font-mono font-semibold">
+                        {statusData.provider.missingEnvVars.join(', ')}
+                      </span>
+                      . Configure them on the server to provision dedicated
+                      sandbox virtual accounts.
+                    </>
+                  )}
                 </p>
               </AlertBanner>
             )}

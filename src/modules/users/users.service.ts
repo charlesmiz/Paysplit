@@ -1,10 +1,11 @@
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import {
   withActorDbContext,
   withSystemAuthDbContext,
   type PaySplitDbTx,
 } from '../../db/index.ts';
 import {
+  kycAuditEvents,
   kycVerifications,
   onboardingProgress,
   profiles,
@@ -15,6 +16,8 @@ import {
   evaluateFinancialEligibility,
   resolveNextOnboardingStep,
 } from '../../lib/security/access-control.ts';
+import { isSandboxAppModeActive } from '../../lib/security/app-mode.ts';
+import { auditEventsIndicateSandboxApproval } from '../kyc/providers/bytid-sandbox-fixtures.ts';
 import {
   getCountryByCode,
   normalizeAndValidatePhone,
@@ -31,6 +34,7 @@ export function buildAuthenticatedContext(record: {
   onboardingRow: typeof onboardingProgress.$inferSelect | null;
   kycRow: typeof kycVerifications.$inferSelect | null;
   salaryRow: typeof salaryCollectionAccounts.$inferSelect | null;
+  kycSandboxOnly?: boolean;
 }): AuthenticatedContextDTO {
   const role: UserRole = record.roleRow?.role ?? 'customer';
   const onboarding = record.onboardingRow ?? {
@@ -91,6 +95,7 @@ export function buildAuthenticatedContext(record: {
     kycIdentityStatus: kyc.identityStatus,
     kycLivenessStatus: kyc.livenessStatus,
     kycFaceMatchStatus: kyc.faceMatchStatus,
+    kycSandboxOnly: record.kycSandboxOnly,
     salaryAccountStatus: salaryAccount.status,
   });
 
@@ -214,12 +219,27 @@ async function queryContextInTx(
     .where(eq(salaryCollectionAccounts.profileId, profile.id))
     .limit(1);
 
+  let kycSandboxOnly = false;
+  if (kycRow?.overallStatus === 'APPROVED' && !isSandboxAppModeActive()) {
+    const recentAudits = await tx
+      .select({
+        eventType: kycAuditEvents.eventType,
+        summary: kycAuditEvents.summary,
+      })
+      .from(kycAuditEvents)
+      .where(eq(kycAuditEvents.profileId, profile.id))
+      .orderBy(desc(kycAuditEvents.createdAt))
+      .limit(20);
+    kycSandboxOnly = auditEventsIndicateSandboxApproval(recentAudits);
+  }
+
   return buildAuthenticatedContext({
     profile,
     roleRow: roleRow ?? null,
     onboardingRow: onboardingRow ?? null,
     kycRow: kycRow ?? null,
     salaryRow: salaryRow ?? null,
+    kycSandboxOnly,
   });
 }
 

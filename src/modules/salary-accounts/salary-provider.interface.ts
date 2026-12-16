@@ -1,11 +1,14 @@
 import type { ProviderBankAccountRecord } from '../../db/schema.ts';
 import type {
+  AppModeState,
+  ProviderSandboxDiagnosticCode,
   SalaryAccountStatus,
   SalaryInflowStatus,
 } from '../../shared/types/domain.ts';
 
 export type SalaryProviderErrorCode =
   | 'PROVIDER_NOT_CONFIGURED'
+  | 'SANDBOX_ONLY_ENFORCED'
   | 'PROVIDER_AUTH_ERROR'
   | 'PROVIDER_NOT_FOUND'
   | 'PROVIDER_UNAVAILABLE'
@@ -38,6 +41,9 @@ export interface SalaryProviderConfigStatus {
   webhookConfigured: boolean;
   environment: 'sandbox' | 'production';
   missingEnvVars: string[];
+  diagnosticCode?: ProviderSandboxDiagnosticCode;
+  diagnosticMessage?: string;
+  appMode?: AppModeState;
 }
 
 export interface ProviderProductAuthInfo {

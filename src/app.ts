@@ -698,8 +698,7 @@ export function createExpressApp(): Express {
       const parsed = submitNigerianIdentitySchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
-          error:
-            'Provide a valid BVN, NIN, Nigerian Passport, or International Passport document image.',
+          error: 'Provide a valid 11-digit BVN or NIN verification payload.',
           code: 'VALIDATION_ERROR',
           fieldErrors: extractFieldErrors(parsed.error),
         });

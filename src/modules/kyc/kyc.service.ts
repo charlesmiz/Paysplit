@@ -12,6 +12,7 @@ import {
   onboardingProgress,
 } from '../../db/schema.ts';
 import { resolveNextOnboardingStep } from '../../lib/security/access-control.ts';
+import { isSandboxAppModeActive } from '../../lib/security/app-mode.ts';
 import {
   computeKycIdentifierHmac,
   verifyKycIdentifierHmac,
@@ -56,6 +57,13 @@ import {
   mapOverallToLegacyKycStatus,
   shouldApplyWebhookStateTransition,
 } from './kyc-status.ts';
+import {
+  buildKycSandboxGuideForCustomer,
+  formatKycAuditTraceTag,
+  getBytidSandboxFixtureById,
+  parseSandboxFixtureIdFromAuditSummary,
+  type ServerBytidSandboxFixture,
+} from './providers/bytid-sandbox-fixtures.ts';
 
 export {
   getKycVerificationProvider,
@@ -113,6 +121,40 @@ function toLivenessPollDto(poll: LivenessSessionPollResult): KycLivenessSessionP
     rejectionReason: poll.rejectionReason ?? null,
     summary: poll.summary,
   };
+}
+
+async function resolveActiveSandboxFixtureForProfile(
+  profileId: string,
+  identityProviderReference: string | null | undefined,
+): Promise<ServerBytidSandboxFixture | null> {
+  const rows = await withSystemAuthDbContext(async (tx) =>
+    tx
+      .select({
+        eventType: kycAuditEvents.eventType,
+        providerReference: kycAuditEvents.providerReference,
+        summary: kycAuditEvents.summary,
+      })
+      .from(kycAuditEvents)
+      .where(eq(kycAuditEvents.profileId, profileId))
+      .orderBy(desc(kycAuditEvents.createdAt))
+      .limit(20),
+  );
+
+  const approvedEvents = rows.filter(
+    (row) => row.eventType === 'kyc.identity_approved',
+  );
+  const matched =
+    (identityProviderReference
+      ? approvedEvents.find(
+          (row) => row.providerReference === identityProviderReference,
+        )
+      : undefined) ?? approvedEvents[0];
+
+  if (!matched) {
+    return null;
+  }
+  const fixtureId = parseSandboxFixtureIdFromAuditSummary(matched.summary);
+  return getBytidSandboxFixtureById(fixtureId);
 }
 
 export class KycServiceError extends Error {
@@ -260,7 +302,7 @@ function assertCustomerEligibleForKyc(
     !isNigeriaCountryCode(canonicalCountry)
   ) {
     throw new KycServiceError(
-      `Your profile operating country is currently set to ${canonicalCountry}. Nigerian BVN, NIN, and Nigerian International Passport registry verification require Nigeria (NG). Update your operating country in Profile Basics or Settings, or use International Passport document inspection in sandbox mode.`,
+      `Your profile operating country is currently set to ${canonicalCountry}. Nigerian BVN and NIN verification require Nigeria (NG). Update your operating country in Profile Basics or Settings.`,
       400,
       'UNSUPPORTED_KYC_REGION',
     );
@@ -342,6 +384,11 @@ export async function getKycStatusForCustomer(
   }));
 
   const configStatus = provider.getConfigurationStatus();
+  const includeSandboxGuide =
+    isSandboxAppModeActive() &&
+    configStatus.configured &&
+    configStatus.environment === 'sandbox' &&
+    configStatus.providerName === 'bytid';
 
   return {
     kyc: context.kyc,
@@ -351,17 +398,23 @@ export async function getKycStatusForCustomer(
       name: configStatus.providerName,
       configured: configStatus.configured,
       environment: configStatus.environment,
-      supportedIdentityTypes: configStatus.supportsPassportRegistry
-        ? ['BVN', 'NIN', 'PASSPORT']
-        : ['BVN', 'NIN'],
+      supportedIdentityTypes: ['BVN', 'NIN'],
       faceMatchSupported: configStatus.faceMatchSupported,
       livenessMode: configStatus.livenessMode,
       supportsSandboxSimulation: Boolean(configStatus.supportsSandboxSimulation),
-      supportsPassportRegistry: Boolean(configStatus.supportsPassportRegistry),
-      supportsPassportDocumentSandbox: Boolean(
-        configStatus.supportsPassportDocumentSandbox,
-      ),
+      supportsPassportRegistry: false,
+      supportsPassportDocumentSandbox: false,
+      diagnosticCode: configStatus.diagnosticCode,
+      diagnosticMessage: configStatus.diagnosticMessage,
+      appMode: configStatus.appMode,
     },
+    sandboxGuide: includeSandboxGuide
+      ? buildKycSandboxGuideForCustomer({
+          profileId: context.profile.id,
+          firstName: context.profile.firstName,
+          lastName: context.profile.lastName,
+        })
+      : null,
     auditEvents,
   };
 }
@@ -374,6 +427,15 @@ export async function startNigerianIdentityVerification(
   input: { identityType: NigerianIdentityType },
   provider: KycVerificationProvider = getKycVerificationProvider(),
 ): Promise<AuthenticatedContextDTO> {
+  if (input.identityType === 'PASSPORT') {
+    throw new KycServiceError(
+      'Passport KYC verification is disabled in this Nigerian BVN/NIN sandbox assessment build. Use BVN or NIN.',
+      400,
+      'PASSPORT_KYC_DISABLED',
+      false,
+    );
+  }
+
   const context = await getAuthenticatedContextByProfileId(
     actor.profileId,
     actor,
@@ -381,13 +443,7 @@ export async function startNigerianIdentityVerification(
   if (!context) {
     throw new AuthServiceError('Account not found.', 404, 'ACCOUNT_NOT_FOUND');
   }
-  const configStatus = provider.getConfigurationStatus();
-  const allowIntlPassport =
-    input.identityType === 'PASSPORT' &&
-    Boolean(configStatus.supportsPassportDocumentSandbox);
-  assertCustomerEligibleForKyc(context, {
-    allowInternationalDocumentSandbox: allowIntlPassport,
-  });
+  assertCustomerEligibleForKyc(context);
 
   if (context.kyc.overallStatus === 'APPROVED') {
     throw new KycServiceError(
@@ -413,16 +469,8 @@ export async function startNigerianIdentityVerification(
   await withSystemAuthDbContext(async (tx) => {
     const existing = await ensureKycRowInSystemTx(tx, actor.profileId);
     const nextIdentityStatus: VerificationStatus = 'IN_PROGRESS';
-    const nextLivenessStatus: VerificationStatus =
-      existing.livenessStatus === 'APPROVED' &&
-      existing.identityType === input.identityType
-        ? 'APPROVED'
-        : 'NOT_STARTED';
-    const nextFaceMatchStatus: VerificationStatus =
-      existing.faceMatchStatus === 'APPROVED' &&
-      existing.identityType === input.identityType
-        ? 'APPROVED'
-        : 'NOT_STARTED';
+    const nextLivenessStatus: VerificationStatus = 'NOT_STARTED';
+    const nextFaceMatchStatus: VerificationStatus = 'NOT_STARTED';
     const nextOverallStatus = computeOverallKycStatus(
       nextIdentityStatus,
       nextLivenessStatus,
@@ -438,10 +486,18 @@ export async function startNigerianIdentityVerification(
       .set({
         identityType: input.identityType,
         identityStatus: nextIdentityStatus,
+        identityMaskedValue: null,
+        identityNumberHmac: null,
+        identityVerifiedAt: null,
         livenessStatus: nextLivenessStatus,
+        livenessProviderReference: null,
+        livenessVerifiedAt: null,
         faceMatchStatus: nextFaceMatchStatus,
+        faceMatchProviderReference: null,
+        faceMatchVerifiedAt: null,
         overallStatus: nextOverallStatus,
         status: legacyStatus,
+        tier: 'tier_0',
         providerName: startResult.providerName,
         providerReference: startResult.providerReference,
         identityProviderReference: startResult.providerReference,
@@ -449,6 +505,7 @@ export async function startNigerianIdentityVerification(
         rejectionReason: null,
         challengeReference: null,
         challengeExpiresAt: null,
+        reviewedAt: null,
         updatedAt: now,
       })
       .where(eq(kycVerifications.id, existing.id));
@@ -463,6 +520,9 @@ export async function startNigerianIdentityVerification(
       now,
     });
 
+    const traceTag = formatKycAuditTraceTag({
+      mode: isSandboxAppModeActive() ? 'sandbox' : 'live',
+    });
     await appendKycAuditEvent(tx, {
       profileId: actor.profileId,
       kycVerificationId: existing.id,
@@ -478,7 +538,7 @@ export async function startNigerianIdentityVerification(
       nextFaceMatchStatus,
       providerName: startResult.providerName,
       providerReference: startResult.providerReference,
-      summary: `Customer started ${input.identityType} verification session.`,
+      summary: `Customer started a new ${input.identityType} verification session. ${traceTag}`,
     });
   });
 
@@ -505,6 +565,7 @@ export async function submitNigerianIdentityVerification(
     passportMode?: KycPassportMode;
     documentImageBase64?: string;
     sandboxOutcome?: BytidDocumentSandboxOutcome;
+    sandboxFixtureId?: string;
     dateOfBirth?: string;
   },
   provider: KycVerificationProvider = getKycVerificationProvider(),
@@ -523,6 +584,15 @@ export async function submitNigerianIdentityVerification(
     );
   }
 
+  if (input.identityType === 'PASSPORT') {
+    throw new KycServiceError(
+      'Passport KYC verification is disabled in this Nigerian BVN/NIN sandbox assessment build. Use BVN or NIN.',
+      400,
+      'PASSPORT_KYC_DISABLED',
+      false,
+    );
+  }
+
   const context = await getAuthenticatedContextByProfileId(
     actor.profileId,
     actor,
@@ -532,44 +602,49 @@ export async function submitNigerianIdentityVerification(
   }
 
   const configStatus = provider.getConfigurationStatus();
-  const isProductionRuntime =
-    (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
 
   if (
     input.sandboxOutcome &&
-    (isProductionRuntime || !configStatus.supportsSandboxSimulation)
+    (!isSandboxAppModeActive() || !configStatus.supportsSandboxSimulation)
   ) {
     throw new KycServiceError(
-      'Sandbox document simulation is strictly forbidden in production or with live provider keys.',
+      'Sandbox simulation is strictly forbidden outside PAYSPLIT_APP_MODE=sandbox or with live provider keys.',
       403,
       'SANDBOX_SIMULATION_FORBIDDEN',
       false,
     );
   }
 
-  const resolvedPassportMode: KycPassportMode | undefined =
-    input.identityType === 'PASSPORT'
-      ? (input.passportMode ??
-        (input.documentImageBase64
-          ? 'document_inspection'
-          : 'nigerian_registry'))
-      : undefined;
-  const isDocumentInspection =
-    input.identityType === 'PASSPORT' &&
-    resolvedPassportMode === 'document_inspection';
-
-  if (isDocumentInspection && !configStatus.supportsPassportDocumentSandbox) {
-    throw new KycServiceError(
-      'International passport document inspection is only available in Bytid sandbox mode.',
-      403,
-      'SANDBOX_SIMULATION_FORBIDDEN',
-      false,
-    );
+  let selectedFixture: ServerBytidSandboxFixture | null = null;
+  if (input.sandboxFixtureId) {
+    if (
+      !isSandboxAppModeActive() ||
+      !configStatus.configured ||
+      configStatus.environment !== 'sandbox' ||
+      configStatus.providerName !== 'bytid'
+    ) {
+      throw new KycServiceError(
+        'Sandbox test fixtures are strictly restricted to configured Bytid sandbox environments.',
+        403,
+        'SANDBOX_SIMULATION_FORBIDDEN',
+        false,
+      );
+    }
+    selectedFixture = getBytidSandboxFixtureById(input.sandboxFixtureId);
+    if (!selectedFixture) {
+      throw new KycServiceError(
+        'Selected sandbox test fixture is not supported in the Bytid fixture catalogue.',
+        400,
+        'INVALID_SANDBOX_FIXTURE',
+        false,
+      );
+    }
   }
 
-  assertCustomerEligibleForKyc(context, {
-    allowInternationalDocumentSandbox: isDocumentInspection,
-  });
+  const resolvedPassportMode: KycPassportMode | undefined = undefined;
+  const isDocumentInspection = false;
+
+  assertCustomerEligibleForKyc(context);
 
   if (context.kyc.overallStatus === 'APPROVED') {
     throw new KycServiceError(
@@ -604,6 +679,13 @@ export async function submitNigerianIdentityVerification(
     );
   }
 
+  const expectedFirstName = selectedFixture
+    ? selectedFixture.expectedFirstName
+    : context.profile.firstName;
+  const expectedLastName = selectedFixture
+    ? selectedFixture.expectedLastName
+    : context.profile.lastName;
+
   let providerResult;
   try {
     providerResult = await provider.verifyIdentity({
@@ -613,8 +695,8 @@ export async function submitNigerianIdentityVerification(
       passportMode: resolvedPassportMode,
       documentImageBase64: input.documentImageBase64,
       sandboxOutcome: input.sandboxOutcome,
-      expectedFirstName: context.profile.firstName,
-      expectedLastName: context.profile.lastName,
+      expectedFirstName,
+      expectedLastName,
       dateOfBirth: input.dateOfBirth ?? null,
       existingReference: context.kyc.providerReference,
     });
@@ -670,9 +752,25 @@ export async function submitNigerianIdentityVerification(
         identityNumberHmac,
         identityProviderReference: providerResult.providerReference,
         identityVerifiedAt:
-          nextIdentityStatus === 'APPROVED' ? now : existing.identityVerifiedAt,
+          nextIdentityStatus === 'APPROVED' ? now : null,
         livenessStatus: nextLivenessStatus,
+        livenessProviderReference:
+          nextLivenessStatus === 'APPROVED'
+            ? existing.livenessProviderReference
+            : null,
+        livenessVerifiedAt:
+          nextLivenessStatus === 'APPROVED'
+            ? existing.livenessVerifiedAt
+            : null,
         faceMatchStatus: nextFaceMatchStatus,
+        faceMatchProviderReference:
+          nextFaceMatchStatus === 'APPROVED'
+            ? existing.faceMatchProviderReference
+            : null,
+        faceMatchVerifiedAt:
+          nextFaceMatchStatus === 'APPROVED'
+            ? existing.faceMatchVerifiedAt
+            : null,
         overallStatus: nextOverallStatus,
         status: legacyStatus,
         providerName: providerResult.providerName,
@@ -706,6 +804,10 @@ export async function submitNigerianIdentityVerification(
       now,
     });
 
+    const traceTag = formatKycAuditTraceTag({
+      mode: isSandboxAppModeActive() ? 'sandbox' : 'live',
+      fixture: selectedFixture,
+    });
     await appendKycAuditEvent(tx, {
       profileId: actor.profileId,
       kycVerificationId: existing.id,
@@ -722,7 +824,7 @@ export async function submitNigerianIdentityVerification(
       providerName: providerResult.providerName,
       providerReference: providerResult.providerReference,
       reasonCode: providerResult.failureCode ?? null,
-      summary: providerResult.summary,
+      summary: `${providerResult.summary} ${traceTag}`,
     });
   });
 
@@ -1228,8 +1330,9 @@ export async function pollBiometricLivenessSession(
 
 /**
  * Sandbox-only active liveness simulation helper.
- * Strictly rejected in production (`NODE_ENV === 'production'`) or whenever the active provider
+ * Strictly rejected whenever PAYSPLIT_APP_MODE !== 'sandbox' OR the active provider
  * does not verify sandbox mode (`uvk_test_` key prefix).
+ * Runtime NODE_ENV=production does NOT block sandbox operation when PAYSPLIT_APP_MODE=sandbox.
  */
 export async function simulateSandboxBiometricLiveness(
   actor: { profileId: string; role: UserRole },
@@ -1239,17 +1342,15 @@ export async function simulateSandboxBiometricLiveness(
   context: AuthenticatedContextDTO;
   session: KycLivenessSessionPollDTO;
 }> {
-  const isProductionRuntime =
-    (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
   const configStatus = provider.getConfigurationStatus();
 
   if (
-    isProductionRuntime ||
+    !isSandboxAppModeActive() ||
     !configStatus.supportsSandboxSimulation ||
     typeof provider.simulateSandboxLivenessSession !== 'function'
   ) {
     throw new KycServiceError(
-      'Sandbox liveness simulation is strictly forbidden outside Bytid sandbox mode.',
+      'Sandbox liveness simulation is strictly forbidden outside PAYSPLIT_APP_MODE=sandbox with a uvk_test_ key.',
       403,
       'SANDBOX_SIMULATION_FORBIDDEN',
       false,
@@ -1338,6 +1439,7 @@ export async function simulateSandboxBiometricLiveness(
       })
       .where(eq(kycVerifications.id, existing.id));
 
+    const simTraceTag = formatKycAuditTraceTag({ mode: 'sandbox' });
     await appendKycAuditEvent(tx, {
       profileId: actor.profileId,
       kycVerificationId: existing.id,
@@ -1354,7 +1456,7 @@ export async function simulateSandboxBiometricLiveness(
       providerName: simResult.providerName,
       providerReference: simResult.sessionId,
       reasonCode: simResult.failureCode ?? null,
-      summary: simResult.summary,
+      summary: `${simResult.summary} ${simTraceTag}`,
     });
   });
 
@@ -1420,15 +1522,13 @@ export async function submitBiometricLiveness(
   }
 
   const configStatus = provider.getConfigurationStatus();
-  const isProductionRuntime =
-    (process.env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
 
   if (
     input.sandboxOutcome &&
-    (isProductionRuntime || !configStatus.supportsSandboxSimulation)
+    (!isSandboxAppModeActive() || !configStatus.supportsSandboxSimulation)
   ) {
     throw new KycServiceError(
-      'Sandbox document simulation is strictly forbidden in production or with live provider keys.',
+      'Sandbox document simulation is strictly forbidden outside PAYSPLIT_APP_MODE=sandbox or with live provider keys.',
       403,
       'SANDBOX_SIMULATION_FORBIDDEN',
       false,
@@ -1639,6 +1739,18 @@ export async function submitBiometricLiveness(
       );
     }
 
+    // Authoritatively resolve any sandbox fixture used during Step 1 from the audit trail
+    // so Step 3 face-match compares against the exact synthetic fixture without modifying user profile
+    const activeSandboxFixture =
+      isSandboxAppModeActive() &&
+      configStatus.environment === 'sandbox' &&
+      configStatus.providerName === 'bytid'
+        ? await resolveActiveSandboxFixtureForProfile(
+            actor.profileId,
+            context.kyc.providerReference,
+          )
+        : null;
+
     // Liveness is authoritatively passed AND usable_for_face_match === true -> run liveness-backed face match
     let faceMatchResult;
     try {
@@ -1653,8 +1765,12 @@ export async function submitBiometricLiveness(
             : undefined,
         documentImageBase64: input.documentImageBase64,
         sandboxOutcome: input.sandboxOutcome,
-        expectedFirstName: context.profile.firstName,
-        expectedLastName: context.profile.lastName,
+        expectedFirstName: activeSandboxFixture
+          ? activeSandboxFixture.expectedFirstName
+          : context.profile.firstName,
+        expectedLastName: activeSandboxFixture
+          ? activeSandboxFixture.expectedLastName
+          : context.profile.lastName,
         livenessSessionId: storedSessionId,
         existingReference: context.kyc.providerReference,
       });
@@ -1723,6 +1839,10 @@ export async function submitBiometricLiveness(
         now,
       });
 
+      const biometricTraceTag = formatKycAuditTraceTag({
+        mode: isSandboxAppModeActive() ? 'sandbox' : 'live',
+        fixture: activeSandboxFixture,
+      });
       await appendKycAuditEvent(tx, {
         profileId: actor.profileId,
         kycVerificationId: existing.id,
@@ -1739,7 +1859,7 @@ export async function submitBiometricLiveness(
         providerName: faceMatchResult.providerName,
         providerReference: faceMatchResult.providerReference,
         reasonCode: faceMatchResult.failureCode ?? null,
-        summary: `${pollResult.summary} ${faceMatchResult.summary}`,
+        summary: `${pollResult.summary} ${faceMatchResult.summary} ${biometricTraceTag}`,
       });
     });
 

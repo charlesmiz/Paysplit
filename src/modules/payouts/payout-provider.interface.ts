@@ -1,4 +1,8 @@
-import type { PayoutBankOptionDTO } from '../../shared/types/domain.ts';
+import type {
+  AppModeState,
+  PayoutBankOptionDTO,
+  ProviderSandboxDiagnosticCode,
+} from '../../shared/types/domain.ts';
 
 export type PayoutProviderErrorCode =
   | 'PROVIDER_NOT_CONFIGURED'
@@ -53,6 +57,9 @@ export interface PayoutProviderConfigStatus {
   environment: 'sandbox' | 'production';
   sandboxOnlyEnforced: boolean;
   missingEnvVars: string[];
+  diagnosticCode?: ProviderSandboxDiagnosticCode;
+  diagnosticMessage?: string;
+  appMode?: AppModeState;
 }
 
 export interface ProviderBalanceItem {

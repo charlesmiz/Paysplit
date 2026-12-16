@@ -11,6 +11,10 @@ import {
   salaryInflows,
   type ProviderBankAccountRecord,
 } from '../../db/schema.ts';
+import {
+  isSandboxAppModeActive,
+  normalizeEnvValue,
+} from '../../lib/security/app-mode.ts';
 import { redactSensitiveText } from '../../lib/security/redaction.ts';
 import type {
   AdminSandboxDepositResultDTO,
@@ -131,6 +135,9 @@ export async function getSalaryAccountStatusForCustomer(actor: {
       webhookConfigured: providerConfig.webhookConfigured,
       environment: providerConfig.environment,
       missingEnvVars: providerConfig.missingEnvVars,
+      diagnosticCode: providerConfig.diagnosticCode,
+      diagnosticMessage: providerConfig.diagnosticMessage,
+      appMode: providerConfig.appMode,
     },
     recentInflows: recentInflowRows.map(mapInflowRow),
   };
@@ -279,10 +286,15 @@ export async function provisionSalaryCollectionAccount(actor: {
     }
 
     if (!provider.isConfigured()) {
+      const cfg = provider.getConfigurationStatus();
+      const isSandboxRestriction =
+        cfg.diagnosticCode !== undefined &&
+        cfg.diagnosticCode !== 'HEPAID_MISSING_CREDENTIALS';
       throw new SalaryAccountServiceError(
-        'HePaid salary collection provider is not configured on this server. Configure HEPAID_BASE_URL and HEPAID_API_KEY in server environment variables (HEPAID_WEBHOOK_SECRET is optional until webhooks are registered).',
-        503,
-        'PROVIDER_NOT_CONFIGURED',
+        cfg.diagnosticMessage ??
+          'HePaid salary collection provider is not configured on this server. Configure HEPAID_BASE_URL and HEPAID_API_KEY in server environment variables (HEPAID_WEBHOOK_SECRET is optional until webhooks are registered).',
+        isSandboxRestriction ? 403 : 503,
+        isSandboxRestriction ? 'SANDBOX_ONLY_ENFORCED' : 'PROVIDER_NOT_CONFIGURED',
         false,
       );
     }
@@ -994,16 +1006,20 @@ export const SANDBOX_ADMIN_DEPOSIT_SIMULATED_LABEL =
   'Simulated Pay-In — Not an actual HePaid payment.';
 
 /**
- * Strictly fails closed whenever NODE_ENV === 'production' OR HEPAID_ENV === 'production'.
- * Internal sandbox test deposits are only permitted in non-production sandbox/dev/test runtimes.
+ * Strictly fails closed whenever NODE_ENV === 'production', HEPAID_ENV is
+ * production/live, or PAYSPLIT_APP_MODE is not explicitly 'sandbox'.
  */
 export function isSandboxAdminDepositEnabled(): boolean {
-  const nodeEnv = (process.env['NODE_ENV'] ?? '').trim().toLowerCase();
-  const hepaidEnv = (process.env['HEPAID_ENV'] ?? '').trim().toLowerCase();
-  if (nodeEnv === 'production' || hepaidEnv === 'production') {
+  const nodeEnv = normalizeEnvValue(process.env['NODE_ENV']).toLowerCase();
+  const hepaidEnv = normalizeEnvValue(process.env['HEPAID_ENV']).toLowerCase();
+  if (
+    nodeEnv === 'production' ||
+    hepaidEnv === 'production' ||
+    hepaidEnv === 'live'
+  ) {
     return false;
   }
-  return true;
+  return isSandboxAppModeActive();
 }
 
 /**

@@ -72,6 +72,13 @@ export const submitNigerianIdentitySchema = z
       )
       .optional(),
     sandboxOutcome: bytidDocumentSandboxOutcomeSchema.optional(),
+    sandboxFixtureId: z
+      .string()
+      .trim()
+      .min(1, 'Invalid sandbox fixture identifier.')
+      .max(64, 'Invalid sandbox fixture identifier.')
+      .regex(/^[a-z0-9_]+$/i, 'Invalid sandbox fixture identifier.')
+      .optional(),
     dateOfBirth: z
       .string()
       .trim()
@@ -99,58 +106,30 @@ export const submitNigerianIdentitySchema = z
       return;
     }
 
-    // PASSPORT flow
-    const mode =
-      data.passportMode ??
-      (data.documentImageBase64 ? 'document_inspection' : 'nigerian_registry');
-
-    if (mode === 'nigerian_registry') {
-      if (!data.identityNumber || !/^[A-Z]\d{8}$/.test(data.identityNumber)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['identityNumber'],
-          message:
-            'Enter a valid Nigerian passport number (1 letter followed by 8 digits, e.g. A12345678).',
-        });
-      }
-      if (data.sandboxOutcome) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['sandboxOutcome'],
-          message:
-            'sandboxOutcome is only supported for passport document inspection.',
-        });
-      }
-      return;
-    }
-
-    // document_inspection mode
-    if (!data.documentImageBase64) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['documentImageBase64'],
-        message:
-          'Upload a clear photo of your international passport biodata page for document inspection.',
-      });
-    }
-    if (
-      data.identityNumber &&
-      !/^[A-Z0-9]{5,20}$/.test(data.identityNumber)
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['identityNumber'],
-        message:
-          'Passport number must be 5 to 20 letters and digits when provided.',
-      });
-    }
+    // PASSPORT flow is disabled in this Nigerian BVN/NIN sandbox assessment build
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['identityType'],
+      message:
+        'Passport verification is disabled in this Nigerian BVN/NIN sandbox assessment build. Select BVN or NIN.',
+    });
   });
 
 export const startIdentityVerificationSchema = z
   .object({
     identityType: nigerianIdentityTypeSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.identityType === 'PASSPORT') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['identityType'],
+        message:
+          'Passport verification is disabled in this Nigerian BVN/NIN sandbox assessment build. Select BVN or NIN.',
+      });
+    }
+  });
 
 export const submitChallengeSchema = z
   .object({

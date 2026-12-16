@@ -1,4 +1,8 @@
 import {
+  normalizeEnvValue,
+  resolveAppMode,
+} from '../../lib/security/app-mode.ts';
+import {
   KycProviderError,
   type FaceMatchVerificationResult,
   type IdentityVerificationResult,
@@ -45,6 +49,7 @@ class UnsupportedKycProvider implements KycVerificationProvider {
   }
 
   public getConfigurationStatus(): ProviderConfigurationStatus {
+    const appMode = resolveAppMode();
     return {
       providerName: this.providerName,
       configured: false,
@@ -53,6 +58,11 @@ class UnsupportedKycProvider implements KycVerificationProvider {
       faceMatchSupported: false,
       livenessMode: 'hosted_active_liveness',
       supportsSandboxSimulation: false,
+      supportsPassportRegistry: false,
+      supportsPassportDocumentSandbox: false,
+      diagnosticCode: 'UNSUPPORTED_KYC_PROVIDER',
+      diagnosticMessage: `Unsupported KYC_PROVIDER "${this.providerName}" configured on this server. Set KYC_PROVIDER="bytid".`,
+      appMode: appMode.appMode,
     };
   }
 
@@ -119,7 +129,7 @@ let testProviderOverride: KycVerificationProvider | null = null;
 export function resolveConfiguredKycProviderName(
   envValue: string | undefined = process.env['KYC_PROVIDER'],
 ): string {
-  const normalized = (envValue ?? '').trim().toLowerCase();
+  const normalized = normalizeEnvValue(envValue).toLowerCase();
   return normalized || DEFAULT_KYC_PROVIDER;
 }
 

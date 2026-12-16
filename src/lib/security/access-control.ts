@@ -54,6 +54,7 @@ export function evaluateFinancialEligibility(input: {
   kycIdentityStatus?: import('../../shared/types/domain.ts').VerificationStatus;
   kycLivenessStatus?: import('../../shared/types/domain.ts').VerificationStatus;
   kycFaceMatchStatus?: import('../../shared/types/domain.ts').VerificationStatus;
+  kycSandboxOnly?: boolean;
   salaryAccountStatus: SalaryAccountStatus;
 }): FinancialEligibilityDTO {
   const blockers: FinancialEligibilityBlocker[] = [];
@@ -71,6 +72,7 @@ export function evaluateFinancialEligibility(input: {
   }
 
   const kycFullyApproved =
+    !input.kycSandboxOnly &&
     input.kycStatus === 'approved' &&
     (input.kycOverallStatus === undefined ||
       input.kycOverallStatus === 'APPROVED') &&

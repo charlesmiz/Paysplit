@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { sql } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool, type PoolConfig } from 'pg';
+import { stripOuterQuotes } from '../lib/security/app-mode.ts';
 import * as schema from './schema.ts';
 
 declare global {
@@ -22,17 +23,6 @@ export function isLocalOrSocketHost(sqlHost: string): boolean {
     sqlHost === '127.0.0.1' ||
     sqlHost === '::1'
   );
-}
-
-function stripOuterQuotes(value: string): string {
-  if (
-    value.length >= 2 &&
-    ((value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'")))
-  ) {
-    return value.slice(1, -1).trim();
-  }
-  return value;
 }
 
 export function normalizePemCertificate(rawPem: string): string {

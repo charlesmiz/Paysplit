@@ -12,6 +12,7 @@ import {
   beneficiaryReservations,
   profiles,
 } from '../../db/schema.ts';
+import { validateStrongHmacSecret } from '../../lib/security/app-mode.ts';
 import {
   maskIdentityNumber,
   redactSensitiveText,
@@ -38,7 +39,6 @@ import { getExternalPayoutProvider } from './payout-provider.registry.ts';
 type AdminActor = { profileId: string; role: UserRole };
 
 const CONFIRMATION_TTL_MS = 10 * 60 * 1000;
-const EPHEMERAL_FALLBACK_HMAC_KEY = crypto.randomBytes(32);
 
 export class PayoutServiceError extends Error {
   constructor(
@@ -68,21 +68,31 @@ interface SignedConfirmationPayload {
   exp: number;
 }
 
-function getConfirmationSigningKey(): Buffer | string {
-  const configured =
-    process.env['KYC_IDENTIFIER_HMAC_SECRET']?.trim() ||
-    process.env['ADMIN_BOOTSTRAP_SECRET']?.trim() ||
-    process.env['HEPAID_WEBHOOK_SECRET']?.trim();
-  if (configured && configured.length >= 16) {
-    return crypto.createHash('sha256').update(`payout-confirm:${configured}`).digest();
+function requireConfirmationSigningKey(): Buffer {
+  const validation = validateStrongHmacSecret(
+    process.env['PAYOUT_CONFIRMATION_HMAC_SECRET'],
+    32,
+  );
+  if (!validation.valid) {
+    throw new PayoutServiceError(
+      validation.reason === 'missing'
+        ? 'Payout confirmation signing secret (PAYOUT_CONFIRMATION_HMAC_SECRET) is not configured on this server.'
+        : 'Payout confirmation signing secret (PAYOUT_CONFIRMATION_HMAC_SECRET) must be at least 32 characters long.',
+      503,
+      'PAYOUT_CONFIRMATION_SECRET_UNCONFIGURED',
+    );
   }
-  return EPHEMERAL_FALLBACK_HMAC_KEY;
+  return crypto
+    .createHash('sha256')
+    .update(`payout-confirm:${validation.secret}`)
+    .digest();
 }
 
 function signConfirmationToken(payload: SignedConfirmationPayload): string {
+  const signingKey = requireConfirmationSigningKey();
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', getConfirmationSigningKey())
+    .createHmac('sha256', signingKey)
     .update(body)
     .digest('base64url');
   return `${body}.${sig}`;
@@ -93,6 +103,7 @@ function verifyConfirmationToken(
   expectedReservationId: string,
   expectedAdminProfileId: string,
 ): SignedConfirmationPayload {
+  const signingKey = requireConfirmationSigningKey();
   const parts = token.trim().split('.');
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
     throw new PayoutServiceError(
@@ -104,7 +115,7 @@ function verifyConfirmationToken(
 
   const [body, sig] = parts;
   const expectedSig = crypto
-    .createHmac('sha256', getConfirmationSigningKey())
+    .createHmac('sha256', signingKey)
     .update(body)
     .digest('base64url');
 
@@ -515,6 +526,9 @@ export async function listAdminPayoutsOverview(
       inTransitBalanceMinor,
       balanceCurrency,
       missingEnvVars: configStatus.missingEnvVars,
+      diagnosticCode: configStatus.diagnosticCode,
+      diagnosticMessage: configStatus.diagnosticMessage,
+      appMode: configStatus.appMode,
     },
     migrationRequired,
     migrationNotice,
@@ -553,10 +567,15 @@ export async function verifyBeneficiaryForPayout(
 
   const provider = getExternalPayoutProvider();
   if (!provider.isConfigured()) {
+    const cfg = provider.getConfigurationStatus();
+    const isSandboxRestriction =
+      cfg.diagnosticCode !== undefined &&
+      cfg.diagnosticCode !== 'HEPAID_MISSING_CREDENTIALS';
     throw new PayoutServiceError(
-      'HePaid sandbox payout provider is not configured on this server.',
-      503,
-      'PROVIDER_NOT_CONFIGURED',
+      cfg.diagnosticMessage ??
+        'HePaid sandbox payout provider is not configured on this server.',
+      isSandboxRestriction ? 403 : 503,
+      isSandboxRestriction ? 'SANDBOX_ONLY_ENFORCED' : 'PROVIDER_NOT_CONFIGURED',
     );
   }
 
@@ -1130,10 +1149,15 @@ export async function initiateBeneficiaryPayout(
 
   const provider = getExternalPayoutProvider();
   if (!provider.isConfigured()) {
+    const cfg = provider.getConfigurationStatus();
+    const isSandboxRestriction =
+      cfg.diagnosticCode !== undefined &&
+      cfg.diagnosticCode !== 'HEPAID_MISSING_CREDENTIALS';
     throw new PayoutServiceError(
-      'HePaid sandbox payout provider is not configured on this server.',
-      503,
-      'PROVIDER_NOT_CONFIGURED',
+      cfg.diagnosticMessage ??
+        'HePaid sandbox payout provider is not configured on this server.',
+      isSandboxRestriction ? 403 : 503,
+      isSandboxRestriction ? 'SANDBOX_ONLY_ENFORCED' : 'PROVIDER_NOT_CONFIGURED',
     );
   }
 

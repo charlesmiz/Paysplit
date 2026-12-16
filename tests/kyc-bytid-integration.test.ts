@@ -99,6 +99,7 @@ async function createVerifiedNigerianCustomer(prefix: string) {
 
 afterEach(() => {
   resetKycVerificationProvider();
+  process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
   if (prevNodeEnv === undefined) {
     delete process.env['NODE_ENV'];
   } else {
@@ -448,8 +449,17 @@ describe('Bytid Hosted Active-Liveness & Face-Match End-to-End Integration', () 
     expect(expiredSubmit.status).toBe(400);
     expect(expiredSubmit.body.code).toBe('LIVENESS_SESSION_EXPIRED');
 
-    // Production runtime strictly blocks sandbox simulation endpoint
+    // NODE_ENV=production + PAYSPLIT_APP_MODE=sandbox permits sandbox simulation (Netlify compatibility)
     process.env['NODE_ENV'] = 'production';
+    process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
+    const netlifySim = await request(app)
+      .post('/api/v1/kyc/liveness/simulate')
+      .set('Authorization', `Bearer ${customerA.sessionToken}`)
+      .send({ outcome: 'expired' });
+    expect(netlifySim.status).toBe(200);
+
+    // Non-sandbox PAYSPLIT_APP_MODE strictly blocks sandbox simulation endpoint
+    process.env['PAYSPLIT_APP_MODE'] = 'production';
     const prodSim = await request(app)
       .post('/api/v1/kyc/liveness/simulate')
       .set('Authorization', `Bearer ${customerA.sessionToken}`)

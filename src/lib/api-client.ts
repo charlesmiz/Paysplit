@@ -369,6 +369,7 @@ export const kycApi = {
     passportMode?: KycPassportMode;
     documentImageBase64?: string;
     sandboxOutcome?: BytidDocumentSandboxOutcome;
+    sandboxFixtureId?: string;
     dateOfBirth?: string;
   }) =>
     apiRequest<{ data: AuthenticatedContextDTO }>(
@@ -399,6 +400,18 @@ export const kycApi = {
       data: AuthenticatedContextDTO;
       session: KycLivenessSessionPollDTO;
     }>('/api/v1/kyc/liveness/session'),
+
+  simulateLiveness: (
+    outcome: 'passed' | 'failed' | 'expired',
+    face?: string,
+  ) =>
+    apiRequest<{
+      data: AuthenticatedContextDTO;
+      session: KycLivenessSessionPollDTO;
+    }>('/api/v1/kyc/liveness/simulate', {
+      method: 'POST',
+      body: face ? { outcome, face } : { outcome },
+    }),
 
   submitLiveness: (input: {
     identityNumber?: string;
