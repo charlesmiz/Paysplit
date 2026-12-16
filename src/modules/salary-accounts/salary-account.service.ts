@@ -32,6 +32,7 @@ import {
   SalaryProviderError,
   type ProvisionedSalaryAccountResult,
 } from './salary-provider.interface.ts';
+import { isHePaidSandboxEnv } from './providers/hepaid.provider.ts';
 import { getSalaryCollectionProvider } from './salary-provider.registry.ts';
 import { PayoutProviderError } from '../payouts/payout-provider.interface.ts';
 import { getExternalPayoutProvider } from '../payouts/payout-provider.registry.ts';
@@ -1006,28 +1007,33 @@ export const SANDBOX_ADMIN_DEPOSIT_SIMULATED_LABEL =
   'Simulated Pay-In — Not an actual HePaid payment.';
 
 /**
- * Strictly fails closed whenever NODE_ENV === 'production', HEPAID_ENV is
- * production/live, or PAYSPLIT_APP_MODE is not explicitly 'sandbox'.
+ * Strictly requires explicit financial-sandbox configuration and explicit opt-in:
+ * 1. PAYSPLIT_APP_MODE === 'sandbox'
+ * 2. HEPAID_ENV === 'sandbox'
+ * 3. ENABLE_SANDBOX_ADMIN_DEPOSIT === 'true'
+ *
+ * Decoupled from runtime `NODE_ENV` so hosted assessment deployments running
+ * with `NODE_ENV=production` can opt into simulated admin pay-ins while live
+ * provider environments and Live-mode accounts remain strictly blocked.
  */
 export function isSandboxAdminDepositEnabled(): boolean {
-  const nodeEnv = normalizeEnvValue(process.env['NODE_ENV']).toLowerCase();
-  const hepaidEnv = normalizeEnvValue(process.env['HEPAID_ENV']).toLowerCase();
-  if (
-    nodeEnv === 'production' ||
-    hepaidEnv === 'production' ||
-    hepaidEnv === 'live'
-  ) {
-    return false;
-  }
-  return isSandboxAppModeActive();
+  const explicitOptIn = normalizeEnvValue(
+    process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'],
+  ).toLowerCase();
+
+  return (
+    isSandboxAppModeActive() &&
+    isHePaidSandboxEnv(process.env['HEPAID_ENV']) &&
+    explicitOptIn === 'true'
+  );
 }
 
 /**
- * Non-production admin-initiated sandbox test salary deposit (`sandbox_admin_deposit`).
+ * Admin-initiated sandbox test salary deposit (`sandbox_admin_deposit`).
  *
- * HePaid's Product API OpenAPI contract (`openapi/product.json`) has no official sandbox
- * inbound pay-in simulator endpoint. This internal PaySplit sandbox tool:
- * - Fails closed when NODE_ENV === 'production' OR HEPAID_ENV === 'production'.
+ * HePaid's Product API does not expose an official sandbox inbound pay-in
+ * simulator endpoint. This internal PaySplit sandbox tool:
+ * - Requires PAYSPLIT_APP_MODE="sandbox", HEPAID_ENV="sandbox", and ENABLE_SANDBOX_ADMIN_DEPOSIT="true".
  * - Requires an authenticated `admin` or `super_admin` actor.
  * - Targets ONLY an eligible KYC-approved customer with an active non-Live salary account.
  * - Enforces positive safe integer minor units and unique idempotency reference (409 on duplicate).
@@ -1048,7 +1054,7 @@ export async function recordAdminSandboxSalaryDeposit(
 ): Promise<AdminSandboxDepositResultDTO> {
   if (!isSandboxAdminDepositEnabled()) {
     throw new SalaryAccountServiceError(
-      'Sandbox admin test deposits are strictly disabled in production environments.',
+      'Sandbox admin test deposits are disabled. Require PAYSPLIT_APP_MODE="sandbox", HEPAID_ENV="sandbox", and ENABLE_SANDBOX_ADMIN_DEPOSIT="true".',
       403,
       'SANDBOX_DEPOSIT_FORBIDDEN',
       false,

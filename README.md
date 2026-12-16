@@ -31,7 +31,7 @@ Many salaried earners in Nigeria receive a single monthly salary credit and must
 - **Hardened One-Time Bootstrap:** First `super_admin` creation requires both `ADMIN_EMAIL` and a 32+ character `ADMIN_BOOTSTRAP_SECRET`, protected by IP rate limiting, timing-safe secret comparison, and PostgreSQL transactional advisory locking (`pg_advisory_xact_lock`). Google/Firebase sign-in cannot self-escalate to an admin role.
 - **Operations Dashboard:** Platform-wide customer overview, KYC status visibility, confirmed inflow metrics, and customer detail inspection.
 - **Deposit Reconciliation:** Admin-triggered **"Reconcile Deposits"** across active HePaid salary accounts (or for a single customer).
-- **Sandbox Simulated Pay-In Tool (Non-Production Only):** Clearly labelled admin tool (`Simulated Pay-In — Not an actual HePaid payment`) to post a test salary credit through the double-entry ledger in non-production sandbox environments when testing without a HePaid inbound simulator. Automatically disabled when `NODE_ENV=production` or `HEPAID_ENV=production`.
+- **Sandbox Simulated Pay-In Tool (Explicit Sandbox Opt-In):** Clearly labelled admin tool (`Simulated Pay-In — Not an actual HePaid payment`) to post a test salary credit through the double-entry ledger when testing without a HePaid inbound simulator. Requires `PAYSPLIT_APP_MODE="sandbox"`, `HEPAID_ENV="sandbox"`, and `ENABLE_SANDBOX_ADMIN_DEPOSIT="true"` (decoupled from runtime `NODE_ENV`, and strictly blocked on Live-mode accounts).
 - **External Beneficiary Payout Console (Sandbox):** List reserved beneficiary commitments, resolve/verify Nigerian bank accounts via HePaid with short-lived HMAC-signed confirmation tokens, initiate sandbox transfers, and reconcile payout statuses.
 
 ---
@@ -122,12 +122,12 @@ External Webhooks (HTTPS POST)
 1. **Configure Destinations:** Create internal goal **Wallets** and external **Beneficiaries**.
 2. **Define Split Rules:** Create priority-ordered rules (fixed NGN amount or percentage of net salary inflow) targeting active wallets or beneficiaries.
 3. **Preview (Read-Only):** Call `POST /api/v1/allocations/preview` using either an explicit amount or the customer's estimated monthly salary to inspect projected allocations, shortfall behavior, and spendable remainder with zero database writes.
-4. **Receive Confirmed Salary Inflow:** Inflows enter the ledger via verified HePaid webhooks, HePaid polling reconciliation (**Check for Deposits** / **Reconcile Deposits**), or—strictly in non-production environments—the admin simulated pay-in tool.
+4. **Receive Confirmed Salary Inflow:** Inflows enter the ledger via HePaid API polling reconciliation (**Check for Deposits** for customers / **Reconcile Deposits** for administrators), verified HePaid webhooks (when `HEPAID_WEBHOOK_SECRET` is configured), or—when explicitly opted in via `ENABLE_SANDBOX_ADMIN_DEPOSIT="true"`—the admin simulated pay-in tool. Because polling is the primary confirmation path when webhooks are not configured, deposit updates are not instantaneous and may require clicking **Check for Deposits** or **Reconcile Deposits**.
 5. **Execute Split Allocation:** Customer triggers `POST /api/v1/financial/execute-split` for a confirmed, unallocated inflow. The engine evaluates rules deterministically in priority order (`skip_and_continue` shortfall policy):
    - Internal wallet rules credit each wallet atomically in the ledger.
    - External beneficiary rules move funds to `beneficiary_reserve` and create `beneficiary_reservations` (`reserved_pending_payout`).
    - Unallocated funds remain in the customer's spendable salary balance.
-6. **External Beneficiary Payouts (Admin Sandbox Workflow):** Administrators verify the beneficiary's bank account via HePaid, receive a 10-minute signed confirmation token, initiate the sandbox transfer, and reconcile settlement state.
+6. **External Beneficiary Payouts (Admin Sandbox Workflow):** Administrators verify the beneficiary's bank account via HePaid, receive a 10-minute signed confirmation token, initiate the sandbox transfer, and reconcile settlement state manually via **Reconcile Status** (payout updates are not instantaneous without webhooks).
 
 ---
 
@@ -136,7 +136,7 @@ External Webhooks (HTTPS POST)
 | Provider | Implemented Capabilities | Sandbox / Submission Limitations |
 | :--- | :--- | :--- |
 | **Bytid** | Nigerian BVN and NIN lookups; hosted active liveness sessions; government-photo face match; signed webhooks; sandbox liveness simulation (`uvk_test_*` with `PAYSPLIT_APP_MODE=sandbox`). | Official live Bytid sandbox NIN/BVN test identities are **not** bundled in this repository (automated tests mock HTTP calls). Real personal NIN/BVN data must never be used in tests. Live `uvk_live_*` keys and non-sandbox `PAYSPLIT_APP_MODE` values fail closed, decoupled from `NODE_ENV=production`. |
-| **HePaid** | Dedicated virtual account provisioning (`POST /v1/virtual-accounts`), account retrieval, paginated transaction polling/reconciliation, fail-closed HMAC webhook processing (`virtual_account.credited` & `transfer.*`), bank directory, account name resolution, and sandbox transfer initiation. | Requires explicit `PAYSPLIT_APP_MODE="sandbox"`, explicit `HEPAID_ENV="sandbox"`, an approved HTTPS sandbox `HEPAID_BASE_URL`, and a non-live API key. HePaid's Product API does not expose an inbound sandbox transfer simulator endpoint; PaySplit's internal `sandbox_admin_deposit` tool remains disabled whenever `NODE_ENV=production`, `HEPAID_ENV=production`, or `PAYSPLIT_APP_MODE` is not `sandbox`. |
+| **HePaid** | Dedicated virtual account provisioning (`POST /v1/virtual-accounts`), account retrieval, paginated transaction polling/reconciliation, fail-closed HMAC webhook processing (`virtual_account.credited` & `transfer.*`), bank directory, account name resolution, and sandbox transfer initiation. | Requires explicit `PAYSPLIT_APP_MODE="sandbox"`, explicit `HEPAID_ENV="sandbox"`, an approved HTTPS sandbox `HEPAID_BASE_URL`, and a non-live API key. `HEPAID_WEBHOOK_SECRET` is optional for API-polling mode; deposit and payout status updates are not instantaneous and may require manual reconciliation (**Check for Deposits** / **Reconcile Deposits** / **Reconcile Status**). `sandbox_admin_deposit` requires `PAYSPLIT_APP_MODE="sandbox"`, `HEPAID_ENV="sandbox"`, and `ENABLE_SANDBOX_ADMIN_DEPOSIT="true"`. |
 | **ZeptoMail / Nodemailer** | Standard SMTP delivery for email verification and password reset messages; non-production console preview fallback when SMTP vars are omitted. | Registration and verification emails are working on Netlify via SMTP. Payment/allocation notification emails (salary credit alerts, split summaries, payout alerts) are not yet implemented (Roadmap Step 5). |
 | **Firebase Auth** | Client Google Sign-In (`firebase/auth`) + server-side ID token verification (`firebase-admin`) synced into PostgreSQL sessions. | Requires `firebase-applet-config.json` (included in Netlify function bundle) and authorized OAuth domains in Firebase Console. |
 
@@ -180,7 +180,7 @@ All secrets are **server-only** (never prefix with `VITE_` and never commit real
 
 ### Core Application
 - `APP_URL` — Public origin URL (e.g., `http://localhost:3000` locally or `https://paysplit-king.netlify.app` on Netlify); used for email links, origin/CSRF validation, and Bytid hosted liveness return URLs.
-- `NODE_ENV` — Runtime environment (`development`, `test`, or `production`). Netlify runs with `NODE_ENV=production`; this controls runtime transport/SMTP/simulation guards and does **not** activate live KYC/payment providers.
+- `NODE_ENV` — Runtime environment (`development`, `test`, or `production`). Hosted deployments run with `NODE_ENV=production`; this controls runtime transport/SMTP behavior and does **not** activate live KYC/payment providers or block `sandbox_admin_deposit` when `ENABLE_SANDBOX_ADMIN_DEPOSIT="true"` and sandbox mode flags are set.
 - `PAYSPLIT_APP_MODE` — **Required** explicit provider operating mode; only `"sandbox"` is permitted in this assessment build (unset, `"production"`, `"live"`, or invalid values fail closed for all Bytid, Dojah, and HePaid operations).
 
 ### PostgreSQL Runtime Connection (Supabase)
@@ -215,8 +215,9 @@ All secrets are **server-only** (never prefix with `VITE_` and never commit real
 - `HEPAID_ENV` — **Required** explicit `"sandbox"` value (`production`/`live`/unset fail closed).
 - `HEPAID_BASE_URL` — Approved HTTPS HePaid sandbox base URL (e.g., `https://hepaid-be-dev-14573850302.europe-west1.run.app`).
 - `HEPAID_API_KEY` — HePaid Product API sandbox secret key (live prefixes fail closed).
-- `HEPAID_WEBHOOK_SECRET` — HePaid webhook signing secret (`whsec_*`); webhook ingestion fails closed if omitted.
+- `HEPAID_WEBHOOK_SECRET` — **Optional for API-polling mode.** When unset, HePaid collection and payout API polling remain fully operational (`configured: true`, `webhookConfigured: false`, `missingEnvVars: []`), while `POST /api/v1/webhooks/hepaid` continues failing closed with `503 WEBHOOK_SECRET_UNCONFIGURED`. Because status updates rely on API polling without webhooks, deposits and payouts are not instantaneous and customers/administrators may need to trigger manual reconciliation (**Check for Deposits**, **Reconcile Deposits**, or **Reconcile Status**).
 - `PAYOUT_CONFIRMATION_HMAC_SECRET` — **Required** dedicated 32+ character secret for signing 10-minute admin beneficiary bank-verification confirmation tokens (fails closed with `503` if unset or shorter than 32 chars).
+- `ENABLE_SANDBOX_ADMIN_DEPOSIT` — **Optional explicit opt-in (`"true"` / `"false"`).** Enables the clearly labelled admin simulated salary pay-in tool (`sandbox_admin_deposit`) when set to `"true"` alongside `PAYSPLIT_APP_MODE="sandbox"` and `HEPAID_ENV="sandbox"` (compatible with hosted `NODE_ENV=production` sandbox deployments while still blocking Live-mode accounts).
 
 ---
 

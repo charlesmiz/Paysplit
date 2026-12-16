@@ -418,6 +418,46 @@ describe('Batch A — HePaid Collection & Payout Sandbox Enforcement (Unit)', ()
         'HEPAID_ENV_REQUIRED',
       );
 
+      // HEPAID_ENV="test" (HePaid's sandbox mode label) is accepted alongside "sandbox"
+      process.env['HEPAID_ENV'] = 'test';
+      const testEnvCollection = new HePaidSalaryCollectionProvider({
+        apiKey: TEST_HEPAID_SANDBOX_KEY,
+        baseUrl: TEST_HEPAID_SANDBOX_URL,
+        fetchImpl: vi.fn() as unknown as typeof fetch,
+      });
+      expect(testEnvCollection.isConfigured()).toBe(true);
+      expect(testEnvCollection.getConfigurationStatus()).toMatchObject({
+        configured: true,
+        environment: 'sandbox',
+        diagnosticCode: 'HEPAID_SANDBOX_CONFIGURED',
+        missingEnvVars: [],
+      });
+
+      const testEnvPayout = new HePaidPayoutProvider({
+        apiKey: TEST_HEPAID_SANDBOX_KEY,
+        baseUrl: TEST_HEPAID_SANDBOX_URL,
+        fetchImpl: vi.fn() as unknown as typeof fetch,
+      });
+      expect(testEnvPayout.isConfigured()).toBe(true);
+      expect(testEnvPayout.getConfigurationStatus()).toMatchObject({
+        configured: true,
+        environment: 'sandbox',
+        diagnosticCode: 'HEPAID_SANDBOX_CONFIGURED',
+        missingEnvVars: [],
+      });
+
+      // Unrecognized HEPAID_ENV values still fail closed
+      process.env['HEPAID_ENV'] = 'staging';
+      expect(testEnvCollection.isConfigured()).toBe(false);
+      expect(testEnvCollection.getConfigurationStatus().diagnosticCode).toBe(
+        'HEPAID_ENV_REQUIRED',
+      );
+      expect(testEnvPayout.isConfigured()).toBe(false);
+      expect(testEnvPayout.getConfigurationStatus().diagnosticCode).toBe(
+        'HEPAID_ENV_REQUIRED',
+      );
+      delete process.env['HEPAID_ENV'];
+
       // Live API prefixes rejected before HTTP call
       for (const liveKey of [
         'hp_live_123456',

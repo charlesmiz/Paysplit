@@ -305,6 +305,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     NODE_ENV: process.env['NODE_ENV'],
     PAYSPLIT_APP_MODE: process.env['PAYSPLIT_APP_MODE'],
     HEPAID_ENV: process.env['HEPAID_ENV'],
+    ENABLE_SANDBOX_ADMIN_DEPOSIT: process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'],
     APP_URL: process.env['APP_URL'],
     KYC_IDENTIFIER_HMAC_SECRET: process.env['KYC_IDENTIFIER_HMAC_SECRET'],
   };
@@ -313,6 +314,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     process.env['NODE_ENV'] = 'test';
     process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
     process.env['HEPAID_ENV'] = 'sandbox';
+    delete process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'];
     process.env['APP_URL'] = 'http://localhost:3000';
     process.env['KYC_IDENTIFIER_HMAC_SECRET'] =
       'batch1_test_hmac_secret_min_32_characters_long_001';
@@ -326,6 +328,7 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     process.env['NODE_ENV'] = 'test';
     process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
     process.env['HEPAID_ENV'] = 'sandbox';
+    delete process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'];
   });
 
   afterAll(async () => {
@@ -804,6 +807,8 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
   });
 
   it('enforces all guardrails on POST /api/v1/admin/salary-accounts/sandbox-deposit and never auto-triggers splits', async () => {
+    process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'] = 'true';
+
     const admin = await registerAndVerifyUser({
       firstName: 'Platform',
       lastName: 'Admin',
@@ -957,22 +962,70 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
     expect(dupRes.status).toBe(409);
     expect(dupRes.body.code).toBe('DUPLICATE_DEPOSIT_REFERENCE');
 
-    // 6. Fail-closed when NODE_ENV=production
+    // 6. Allowed when NODE_ENV=production alongside PAYSPLIT_APP_MODE=sandbox, HEPAID_ENV=sandbox, and ENABLE_SANDBOX_ADMIN_DEPOSIT=true
     process.env['NODE_ENV'] = 'production';
-    const prodNodeRes = await request(app)
+    process.env['PAYSPLIT_APP_MODE'] = 'sandbox';
+    process.env['HEPAID_ENV'] = 'sandbox';
+    process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'] = 'true';
+    const prodNodeSandboxRes = await request(app)
       .post('/api/v1/admin/salary-accounts/sandbox-deposit')
       .set('Authorization', `Bearer ${admin.sessionToken}`)
       .set('X-Requested-With', 'PaySplitClient')
       .send({
         profileId: eligibleCustomer.profileId,
         amountNgn: 50000,
-        reference: 'SIM-PROD-BLOCKED-1',
+        reference: 'SIM-PROD-NODE-SANDBOX-1',
       });
-    expect(prodNodeRes.status).toBe(403);
-    expect(prodNodeRes.body.code).toBe('SANDBOX_DEPOSIT_FORBIDDEN');
+    expect(prodNodeSandboxRes.status).toBe(201);
+    expect(prodNodeSandboxRes.body.data).toMatchObject({
+      providerName: 'sandbox_admin_deposit',
+      providerMode: 'Test',
+      amountMinor: 5_000_000,
+      splitAutoExecuted: false,
+    });
 
-    // 7. Fail-closed when HEPAID_ENV=production (even if NODE_ENV=test)
-    process.env['NODE_ENV'] = 'test';
+    // Live-mode account remains strictly blocked even under NODE_ENV=production + explicit opt-in
+    const prodNodeLiveAcctRes = await request(app)
+      .post('/api/v1/admin/salary-accounts/sandbox-deposit')
+      .set('Authorization', `Bearer ${admin.sessionToken}`)
+      .set('X-Requested-With', 'PaySplitClient')
+      .send({
+        profileId: liveModeCustomer.profileId,
+        amountNgn: 50000,
+        reference: 'SIM-PROD-NODE-LIVE-ACCT-1',
+      });
+    expect(prodNodeLiveAcctRes.status).toBe(403);
+    expect(prodNodeLiveAcctRes.body.code).toBe('LIVE_ACCOUNT_SIMULATION_FORBIDDEN');
+
+    // 7. Fail-closed when ENABLE_SANDBOX_ADMIN_DEPOSIT is missing or false
+    delete process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'];
+    const missingOptInRes = await request(app)
+      .post('/api/v1/admin/salary-accounts/sandbox-deposit')
+      .set('Authorization', `Bearer ${admin.sessionToken}`)
+      .set('X-Requested-With', 'PaySplitClient')
+      .send({
+        profileId: eligibleCustomer.profileId,
+        amountNgn: 50000,
+        reference: 'SIM-NO-OPTIN-1',
+      });
+    expect(missingOptInRes.status).toBe(403);
+    expect(missingOptInRes.body.code).toBe('SANDBOX_DEPOSIT_FORBIDDEN');
+
+    process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'] = 'false';
+    const falseOptInRes = await request(app)
+      .post('/api/v1/admin/salary-accounts/sandbox-deposit')
+      .set('Authorization', `Bearer ${admin.sessionToken}`)
+      .set('X-Requested-With', 'PaySplitClient')
+      .send({
+        profileId: eligibleCustomer.profileId,
+        amountNgn: 50000,
+        reference: 'SIM-FALSE-OPTIN-1',
+      });
+    expect(falseOptInRes.status).toBe(403);
+    expect(falseOptInRes.body.code).toBe('SANDBOX_DEPOSIT_FORBIDDEN');
+
+    // 8. Fail-closed when HEPAID_ENV=production (even with ENABLE_SANDBOX_ADMIN_DEPOSIT=true)
+    process.env['ENABLE_SANDBOX_ADMIN_DEPOSIT'] = 'true';
     process.env['HEPAID_ENV'] = 'production';
     const prodHePaidRes = await request(app)
       .post('/api/v1/admin/salary-accounts/sandbox-deposit')
@@ -985,6 +1038,34 @@ describe('Batch 1 — Full End-to-End Integration (Isolated PGlite + RLS)', () =
       });
     expect(prodHePaidRes.status).toBe(403);
     expect(prodHePaidRes.body.code).toBe('SANDBOX_DEPOSIT_FORBIDDEN');
+
+    // 9. Fail-closed when PAYSPLIT_APP_MODE is unset or live/production
+    process.env['HEPAID_ENV'] = 'sandbox';
+    delete process.env['PAYSPLIT_APP_MODE'];
+    const unsetAppModeRes = await request(app)
+      .post('/api/v1/admin/salary-accounts/sandbox-deposit')
+      .set('Authorization', `Bearer ${admin.sessionToken}`)
+      .set('X-Requested-With', 'PaySplitClient')
+      .send({
+        profileId: eligibleCustomer.profileId,
+        amountNgn: 50000,
+        reference: 'SIM-UNSET-MODE-1',
+      });
+    expect(unsetAppModeRes.status).toBe(403);
+    expect(unsetAppModeRes.body.code).toBe('SANDBOX_DEPOSIT_FORBIDDEN');
+
+    process.env['PAYSPLIT_APP_MODE'] = 'production';
+    const liveAppModeRes = await request(app)
+      .post('/api/v1/admin/salary-accounts/sandbox-deposit')
+      .set('Authorization', `Bearer ${admin.sessionToken}`)
+      .set('X-Requested-With', 'PaySplitClient')
+      .send({
+        profileId: eligibleCustomer.profileId,
+        amountNgn: 50000,
+        reference: 'SIM-LIVE-MODE-1',
+      });
+    expect(liveAppModeRes.status).toBe(403);
+    expect(liveAppModeRes.body.code).toBe('SANDBOX_DEPOSIT_FORBIDDEN');
   });
 
   it('reconciles confirmed deposits via customer and admin endpoints with idempotent second pass', async () => {

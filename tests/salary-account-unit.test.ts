@@ -27,7 +27,7 @@ describe('Batch 2B.1 Unit: HePaidSalaryCollectionProvider (Official OpenAPI Cont
     ).toBe('https://hepaid-be-dev-14573850302.europe-west1.run.app');
   });
 
-  it('fails closed with 503 PROVIDER_NOT_CONFIGURED when server env vars are missing', async () => {
+  it('fails closed with 503 PROVIDER_NOT_CONFIGURED when server env vars are missing and marks HEPAID_WEBHOOK_SECRET optional', async () => {
     const provider = new HePaidSalaryCollectionProvider({
       apiKey: '',
       baseUrl: '',
@@ -38,11 +38,7 @@ describe('Batch 2B.1 Unit: HePaidSalaryCollectionProvider (Official OpenAPI Cont
     const cfg = provider.getConfigurationStatus();
     expect(cfg.configured).toBe(false);
     expect(cfg.webhookConfigured).toBe(false);
-    expect(cfg.missingEnvVars).toEqual([
-      'HEPAID_BASE_URL',
-      'HEPAID_API_KEY',
-      'HEPAID_WEBHOOK_SECRET',
-    ]);
+    expect(cfg.missingEnvVars).toEqual(['HEPAID_BASE_URL', 'HEPAID_API_KEY']);
 
     await expect(
       provider.provisionCollectionAccount({
@@ -57,6 +53,29 @@ describe('Batch 2B.1 Unit: HePaidSalaryCollectionProvider (Official OpenAPI Cont
       }),
     ).rejects.toMatchObject({
       code: 'PROVIDER_NOT_CONFIGURED',
+      statusCode: 503,
+    });
+
+    const pollingOnlyProvider = new HePaidSalaryCollectionProvider({
+      apiKey: 'sk_test_hepaid_key',
+      baseUrl: 'https://hepaid-be-dev-14573850302.europe-west1.run.app/v1',
+      webhookSecret: '',
+      environment: 'sandbox',
+      appMode: 'sandbox',
+    });
+
+    expect(pollingOnlyProvider.isConfigured()).toBe(true);
+    expect(pollingOnlyProvider.getConfigurationStatus()).toMatchObject({
+      configured: true,
+      webhookConfigured: false,
+      missingEnvVars: [],
+    });
+    await expect(
+      pollingOnlyProvider.parsePaymentWebhook(Buffer.from('{}', 'utf8'), {
+        'HePaid-Signature': 't=1780000000,v1=' + 'a'.repeat(64),
+      }),
+    ).rejects.toMatchObject({
+      code: 'WEBHOOK_SECRET_UNCONFIGURED',
       statusCode: 503,
     });
   });

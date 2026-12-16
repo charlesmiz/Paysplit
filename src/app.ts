@@ -285,7 +285,12 @@ export function createExpressApp(): Express {
       status: 'ok',
       service: 'paysplit-api',
       batch: '2B',
-      runtime: process.env['NETLIFY'] === 'true' ? 'netlify-functions' : 'node-express',
+      runtime:
+        process.env['NETLIFY'] === 'true'
+          ? 'netlify-functions'
+          : process.env['VERCEL'] === '1'
+            ? 'vercel-functions'
+            : 'node-express',
     });
   });
 

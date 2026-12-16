@@ -55,6 +55,13 @@ export function hasHePaidLiveKeyPrefix(apiKey: string): boolean {
   return HEPAID_LIVE_KEY_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
+export function isHePaidSandboxEnv(
+  rawEnv: string | undefined | null,
+): boolean {
+  const normalized = normalizeEnvValue(rawEnv).toLowerCase();
+  return normalized === 'sandbox' || normalized === 'test';
+}
+
 function delayMs(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -378,10 +385,10 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
       diagnosticCode = 'HEPAID_LIVE_ENV_FORBIDDEN';
       diagnosticMessage =
         'Production HePaid mode (HEPAID_ENV=production) is blocked in this sandbox-only assessment build. Set HEPAID_ENV="sandbox".';
-    } else if (rawEnv !== 'sandbox') {
+    } else if (!isHePaidSandboxEnv(rawEnv)) {
       diagnosticCode = 'HEPAID_ENV_REQUIRED';
       diagnosticMessage =
-        'HEPAID_ENV must be explicitly set to "sandbox" on this server; PaySplit fails closed when HEPAID_ENV is unset or unrecognized.';
+        'HEPAID_ENV must be explicitly set to "sandbox" (or "test") on this server; PaySplit fails closed when HEPAID_ENV is unset or unrecognized.';
     } else if (liveKey) {
       diagnosticCode = 'HEPAID_LIVE_KEY_FORBIDDEN';
       diagnosticMessage =
@@ -425,7 +432,6 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
     const missingEnvVars: string[] = [];
     if (!cfg.baseUrl) missingEnvVars.push('HEPAID_BASE_URL');
     if (!cfg.apiKey) missingEnvVars.push('HEPAID_API_KEY');
-    if (!cfg.webhookSecret) missingEnvVars.push('HEPAID_WEBHOOK_SECRET');
     if (cfg.appModeResolution.mode === 'missing') {
       missingEnvVars.push('PAYSPLIT_APP_MODE');
     }
@@ -473,7 +479,7 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
       );
     }
 
-    if (!cfg.appModeResolution.ok || cfg.rawEnv !== 'sandbox') {
+    if (!cfg.appModeResolution.ok || !isHePaidSandboxEnv(cfg.rawEnv)) {
       throw new SalaryProviderError(
         cfg.diagnosticMessage,
         'SANDBOX_ONLY_ENFORCED',
@@ -1368,7 +1374,11 @@ export class HePaidSalaryCollectionProvider implements SalaryCollectionProvider 
     nowMs: number = Date.now(),
   ): Promise<NormalizedPaymentWebhookEvent> {
     const cfg = this.getConfig();
-    if (!cfg.appModeResolution.ok || cfg.rawEnv !== 'sandbox' || cfg.liveKey) {
+    if (
+      !cfg.appModeResolution.ok ||
+      !isHePaidSandboxEnv(cfg.rawEnv) ||
+      cfg.liveKey
+    ) {
       throw new SalaryProviderError(
         cfg.diagnosticMessage,
         'SANDBOX_ONLY_ENFORCED',

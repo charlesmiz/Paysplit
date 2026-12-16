@@ -82,6 +82,7 @@ describe('HePaid Polling Unit Tests (Mocked HTTP — Separated from Live Sandbox
     expect(provider.getConfigurationStatus()).toMatchObject({
       configured: true,
       webhookConfigured: false,
+      missingEnvVars: [],
     });
 
     const product = await provider.verifyProductAuth();
@@ -128,6 +129,15 @@ describe('HePaid Polling Unit Tests (Mocked HTTP — Separated from Live Sandbox
     expect(sigCheck).toEqual({
       valid: false,
       reason: 'WEBHOOK_SECRET_UNCONFIGURED',
+    });
+
+    await expect(
+      provider.parsePaymentWebhook(Buffer.from('{}', 'utf8'), {
+        'HePaid-Signature': 't=1780000000,v1=' + 'a'.repeat(64),
+      }),
+    ).rejects.toMatchObject({
+      code: 'WEBHOOK_SECRET_UNCONFIGURED',
+      statusCode: 503,
     });
   });
 

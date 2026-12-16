@@ -3,10 +3,15 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
     "build": "vite build",
+    "vercel-build": "esbuild src/vercel/app.ts --bundle --platform=node --target=node22 --format=cjs --outfile=dist-api/index.cjs",
+    "build:vercel": "vite build && npm run vercel-build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",

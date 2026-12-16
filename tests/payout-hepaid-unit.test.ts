@@ -417,4 +417,65 @@ describe('Batch 3C — HePaidPayoutProvider Unit Tests (Sandbox Guard, API Contr
       statusCode: 403,
     });
   });
+
+  it('reports configured=true, webhookConfigured=false, missingEnvVars=[] without HEPAID_WEBHOOK_SECRET while allowing payout polling and blocking webhooks', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: [{ code: '058', name: 'GTBank', logoUrl: null }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              id: 'tr_poll_01',
+              reference: 'ps-pay-poll-01',
+              status: 'Succeeded',
+              amount: 120_000,
+              currency: 'NGN',
+              fee: 0,
+              gateway: 'monnify',
+              mode: 'Test',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const provider = createSandboxProvider(
+      fetchMock as unknown as typeof fetch,
+      { webhookSecret: '' },
+    );
+
+    expect(provider.isConfigured()).toBe(true);
+    expect(provider.getConfigurationStatus()).toMatchObject({
+      configured: true,
+      webhookConfigured: false,
+      missingEnvVars: [],
+    });
+
+    const banks = await provider.listBanks('NGN');
+    expect(banks).toHaveLength(1);
+
+    const status = await provider.getTransferByReference('ps-pay-poll-01');
+    expect(status.status).toBe('Succeeded');
+
+    await expect(
+      provider.parseTransferWebhook(Buffer.from('{}', 'utf8'), {
+        'hepaid-signature': `t=${Math.floor(Date.now() / 1000)},v1=${'a'.repeat(64)}`,
+        'hepaid-event-id': 'evt_tr_missing_secret',
+        'hepaid-event-type': 'transfer.succeeded',
+      }),
+    ).rejects.toMatchObject({
+      code: 'WEBHOOK_SECRET_UNCONFIGURED',
+      statusCode: 503,
+    });
+  });
 });
