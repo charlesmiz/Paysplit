@@ -39,7 +39,10 @@ import type {
   VerificationStatus,
 } from '../../shared/types/domain.ts';
 import { AuthServiceError } from '../auth/auth.service.ts';
-import { getAuthenticatedContextByProfileId } from '../users/users.service.ts';
+import {
+  getAuthenticatedContextByProfileId,
+  notifyCustomerByProfileId,
+} from '../users/users.service.ts';
 import {
   KycProviderError,
   type KycVerificationProvider,
@@ -1870,6 +1873,23 @@ export async function submitBiometricLiveness(
     if (!updated) {
       throw new Error('Failed to reload account context after biometric face match.');
     }
+    if (
+      updated.kyc.overallStatus === 'APPROVED' ||
+      updated.kyc.overallStatus === 'REJECTED'
+    ) {
+      const approved = updated.kyc.overallStatus === 'APPROVED';
+      void notifyCustomerByProfileId({
+        profileId: actor.profileId,
+        preferenceKey: 'kycStatusUpdates',
+        kind: 'kyc_status_update',
+        subject: approved
+          ? 'PaySplit KYC approved — your account is verified'
+          : 'PaySplit KYC update — action required',
+        text: approved
+          ? 'Your Nigerian identity and biometric liveness verification have been approved. You can now provision your dedicated salary collection account and execute automated salary splits.'
+          : `Your identity verification could not be approved${updated.kyc.rejectionReason ? `: ${updated.kyc.rejectionReason}` : '.'} Sign in to PaySplit to review and retry.`,
+      });
+    }
     return updated;
   }
 
@@ -2014,6 +2034,23 @@ export async function submitBiometricLiveness(
   );
   if (!updated) {
     throw new Error('Failed to reload account context after biometric submission.');
+  }
+  if (
+    updated.kyc.overallStatus === 'APPROVED' ||
+    updated.kyc.overallStatus === 'REJECTED'
+  ) {
+    const approved = updated.kyc.overallStatus === 'APPROVED';
+    void notifyCustomerByProfileId({
+      profileId: actor.profileId,
+      preferenceKey: 'kycStatusUpdates',
+      kind: 'kyc_status_update',
+      subject: approved
+        ? 'PaySplit KYC approved — your account is verified'
+        : 'PaySplit KYC update — action required',
+      text: approved
+        ? 'Your Nigerian identity and biometric liveness verification have been approved. You can now provision your dedicated salary collection account and execute automated salary splits.'
+        : `Your identity verification could not be approved${updated.kyc.rejectionReason ? `: ${updated.kyc.rejectionReason}` : '.'} Sign in to PaySplit to review and retry.`,
+    });
   }
   return updated;
 }
@@ -2191,7 +2228,7 @@ export async function processKycProviderWebhook(
 
   const now = new Date();
 
-  return withSystemAuthDbContext(async (tx) => {
+  const webhookResult = await withSystemAuthDbContext(async (tx) => {
     // Atomic deduplication via ON CONFLICT DO NOTHING on unique provider_event_id
     const insertedEvents = await tx
       .insert(kycWebhookEvents)
@@ -2389,6 +2426,41 @@ export async function processKycProviderWebhook(
       duplicate: false,
       processingStatus: 'processed' as const,
       providerEventId: event.providerEventId,
+      notifiableTransition:
+        nextOverallStatus !== kycRow.overallStatus &&
+        (nextOverallStatus === 'APPROVED' || nextOverallStatus === 'REJECTED')
+          ? {
+              profileId: kycRow.profileId,
+              status: nextOverallStatus,
+              reason: event.rejectionReason ?? null,
+            }
+          : null,
     };
   });
+
+  if (
+    'notifiableTransition' in webhookResult &&
+    webhookResult.notifiableTransition
+  ) {
+    const t = webhookResult.notifiableTransition;
+    const approved = t.status === 'APPROVED';
+    void notifyCustomerByProfileId({
+      profileId: t.profileId,
+      preferenceKey: 'kycStatusUpdates',
+      kind: 'kyc_status_update',
+      subject: approved
+        ? 'PaySplit KYC approved — your account is verified'
+        : 'PaySplit KYC update — action required',
+      text: approved
+        ? 'Your Nigerian identity and biometric liveness verification have been approved. You can now provision your dedicated salary collection account and execute automated salary splits.'
+        : `Your identity verification could not be approved${t.reason ? `: ${t.reason}` : '.'} Sign in to PaySplit to review and retry.`,
+    });
+  }
+
+  return {
+    accepted: webhookResult.accepted,
+    duplicate: webhookResult.duplicate,
+    processingStatus: webhookResult.processingStatus,
+    providerEventId: webhookResult.providerEventId,
+  };
 }

@@ -52,7 +52,7 @@ export function resetRateLimitStore(): void {
 }
 
 /**
- * Distributed PostgreSQL-backed rate limiter (serverless-safe across Netlify Functions
+ * Distributed PostgreSQL-backed rate limiter (serverless-safe across Vercel serverless
  * cold starts and concurrent instances). Uses an atomic UPSERT on `rate_limit_buckets`.
  */
 export async function consumeDbRateLimit(

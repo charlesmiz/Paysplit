@@ -421,7 +421,7 @@ describe(
         const r = await request(app)
           .post('/api/v1/split-rules')
           .set('Authorization', `Bearer ${cust.sessionToken}`)
-          .send(rule);
+          .send({ ...rule, status: 'active', confirmActivation: true });
         expect(r.status).toBe(201);
       }
 
@@ -442,7 +442,7 @@ describe(
 
       expect(execRes.status).toBe(201);
       const data = execRes.body.data;
-      expect(data.status).toBe('completed');
+      expect(data.status).toBe('partially_completed');
       expect(data.idempotencyStatus).toBe('executed');
       expect(data.accountingSummary.externalBeneficiaryPayoutsInitiated).toBe(
         false,
@@ -602,7 +602,7 @@ describe(
       );
     });
 
-    it('enforces full-rule atomicity and stops lower-priority rules on shortfall while preserving spendable remainder', async () => {
+    it('enforces FR-19 skip_and_continue: skips unfundable rules without partial fulfillment and funds lower-priority rules that fit', async () => {
       const cust = await registerCustomer('shortfall_exec', {
         makeFinanciallyEligible: true,
       });
@@ -622,8 +622,8 @@ describe(
 
       // Inflow = ₦100,000
       // P1: ₦60,000 -> allocated (remaining ₦40,000)
-      // P2: ₦50,000 -> INSUFFICIENT_REMAINING_FUNDS (shortfall ₦10,000)
-      // P3: ₦10,000 -> STOPPED_AFTER_SHORTFALL (must NOT jump ahead of P2!)
+      // P2: ₦50,000 -> INSUFFICIENT_REMAINING_FUNDS (shortfall ₦10,000, skipped without partial fulfillment)
+      // P3: ₦10,000 -> allocated under FR-19 skip_and_continue (remaining ₦30,000)
       for (const rule of [
         {
           name: 'P1 Fixed 60k',
@@ -653,7 +653,7 @@ describe(
         await request(app)
           .post('/api/v1/split-rules')
           .set('Authorization', `Bearer ${cust.sessionToken}`)
-          .send(rule);
+          .send({ ...rule, status: 'active', confirmActivation: true });
       }
 
       const inflow = await seedSalaryInflow({
@@ -672,29 +672,36 @@ describe(
 
       expect(res.status).toBe(201);
       const d = res.body.data;
+      expect(d.status).toBe('partially_completed');
       expect(d.summary.shortfallTriggered).toBe(true);
-      expect(d.summary.totalAllocatedToWalletsMinor).toBe(6_000_000);
-      expect(d.spendableRemainderMinor).toBe(4_000_000);
-      expect(d.walletAllocationsCompleted).toHaveLength(1);
-      expect(d.walletAllocationsCompleted[0].walletId).toBe(w1.body.data.id);
+      expect(d.summary.totalAllocatedToWalletsMinor).toBe(7_000_000); // ₦60k + ₦10k
+      expect(d.spendableRemainderMinor).toBe(3_000_000); // ₦30k
+      expect(d.walletAllocationsCompleted).toHaveLength(2);
+      expect(d.walletAllocationsCompleted.map((w: { walletId: string }) => w.walletId)).toEqual([
+        w1.body.data.id,
+        w3.body.data.id,
+      ]);
 
       const skipped = d.skippedRules as Array<{
         ruleName: string;
         skipReason: string;
         shortfallMinor: number;
       }>;
-      expect(skipped).toHaveLength(2);
+      expect(skipped).toHaveLength(1);
       expect(skipped[0].ruleName).toBe('P2 Fixed 50k');
       expect(skipped[0].skipReason).toBe('INSUFFICIENT_REMAINING_FUNDS');
       expect(skipped[0].shortfallMinor).toBe(1_000_000);
-      expect(skipped[1].ruleName).toBe('P3 Fixed 10k');
-      expect(skipped[1].skipReason).toBe('STOPPED_AFTER_SHORTFALL');
 
-      // Verify P3 wallet stayed at 0
+      // Verify P2 wallet stayed at 0 and P3 wallet received ₦10,000
+      const w2Db = await withSystemAuthDbContext((tx) =>
+        tx.select().from(wallets).where(eq(wallets.id, w2.body.data.id)),
+      );
+      expect(Number(w2Db[0].balanceMinor)).toBe(0);
+
       const w3Db = await withSystemAuthDbContext((tx) =>
         tx.select().from(wallets).where(eq(wallets.id, w3.body.data.id)),
       );
-      expect(Number(w3Db[0].balanceMinor)).toBe(0);
+      expect(Number(w3Db[0].balanceMinor)).toBe(1_000_000);
       await assertDoubleEntryLedgerBalancedForProfile(cust.profileId);
     });
 
@@ -837,6 +844,8 @@ describe(
           walletId: w.body.data.id,
           allocationMethod: 'percentage',
           allocationAmountOrPercent: 40,
+          status: 'active',
+          confirmActivation: true,
         });
       await request(app)
         .post('/api/v1/split-rules')
@@ -848,6 +857,8 @@ describe(
           beneficiaryId: b.body.data.id,
           allocationMethod: 'percentage',
           allocationAmountOrPercent: 10,
+          status: 'active',
+          confirmActivation: true,
         });
 
       const inflow = await seedSalaryInflow({
@@ -957,6 +968,8 @@ describe(
           walletId: w.body.data.id,
           allocationMethod: 'percentage',
           allocationAmountOrPercent: 50,
+          status: 'active',
+          confirmActivation: true,
         });
       await request(app)
         .post('/api/v1/split-rules')
@@ -968,6 +981,8 @@ describe(
           beneficiaryId: b.body.data.id,
           allocationMethod: 'percentage',
           allocationAmountOrPercent: 25,
+          status: 'active',
+          confirmActivation: true,
         });
 
       const inflow = await seedSalaryInflow({

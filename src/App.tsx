@@ -25,8 +25,12 @@ import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { ThemeProvider } from './context/ThemeContext.tsx';
 import {
   canAccessAdminArea,
+  evaluateAdminRouteAccess,
   evaluateCustomerRouteAccess,
+  isCustomerRole,
 } from './lib/security/access-control.ts';
+
+import type { AdminSection } from './shared/types/domain.ts';
 
 function useLocationRoute() {
   const [locationState, setLocationState] = React.useState(() => ({
@@ -79,12 +83,9 @@ const CUSTOMER_PROTECTED_PATHS = new Set([
 function PaySplitRouter() {
   const { authContext, loading, logout } = useAuth();
   const { pathname, searchParams, navigate } = useLocationRoute();
-  const [adminSection, setAdminSection] = React.useState<
-    'overview' | 'payouts' | 'users' | 'settings'
-  >('overview');
+  const [adminSection, setAdminSection] = React.useState<AdminSection>('overview');
 
-  // Route authenticated users away from root '/' into their workspace;
-  // unauthenticated visitors see the Figma P03 Public Marketing Landing Page at '/'.
+  // Route authenticated users away from root '/' into their authorized portal.
   React.useEffect(() => {
     if (loading) return;
     if ((pathname === '/' || pathname === '') && authContext) {
@@ -112,6 +113,7 @@ function PaySplitRouter() {
       const decision = evaluateCustomerRouteAccess({
         isAuthenticated: Boolean(authContext),
         emailVerified: Boolean(authContext?.onboarding.emailVerified),
+        role: authContext?.role ?? null,
         requestedPath: pathname,
       });
       if (!decision.allowed) {
@@ -128,9 +130,19 @@ function PaySplitRouter() {
       }
     }
 
-    if (pathname === '/admin/dashboard') {
-      if (!authContext) {
-        navigate('/admin/login', true);
+    if (
+      pathname === '/admin' ||
+      pathname === '/admin/' ||
+      pathname === '/admin/login' ||
+      pathname === '/admin/dashboard'
+    ) {
+      const adminDecision = evaluateAdminRouteAccess({
+        isAuthenticated: Boolean(authContext),
+        role: authContext?.role ?? null,
+        requestedPath: pathname,
+      });
+      if (!adminDecision.allowed && adminDecision.action === 'redirect') {
+        navigate(adminDecision.redirectTo, true);
       }
     }
   }, [pathname, searchParams, loading, authContext, navigate]);
@@ -179,13 +191,20 @@ function PaySplitRouter() {
   }
 
   if (pathname === '/forgot-password') {
-    return <ForgotPasswordView onNavigate={navigate} />;
+    return <ForgotPasswordView portalMode="customer" onNavigate={navigate} />;
+  }
+
+  if (pathname === '/admin/forgot-password') {
+    return <ForgotPasswordView portalMode="admin" onNavigate={navigate} />;
   }
 
   if (pathname === '/reset-password') {
     return (
       <ResetPasswordView
         token={searchParams.get('token')}
+        portalMode={
+          searchParams.get('portal') === 'admin' ? 'admin' : 'customer'
+        }
         onNavigate={navigate}
       />
     );
@@ -194,7 +213,30 @@ function PaySplitRouter() {
   // ========================================================================
   // Administrator Portal Routes (/admin/*)
   // ========================================================================
-  if (pathname === '/admin/login') {
+  if (
+    pathname === '/admin' ||
+    pathname === '/admin/' ||
+    pathname === '/admin/login'
+  ) {
+    if (authContext && canAccessAdminArea(authContext.role)) {
+      return (
+        <AdminShell
+          authContext={authContext}
+          activeSection={adminSection}
+          onSelectSection={setAdminSection}
+          onNavigate={navigate}
+          onLogout={async () => {
+            await logout();
+            navigate('/admin/login', true);
+          }}
+        >
+          <AdminDashboardView
+            activeSection={adminSection}
+            onSelectSection={setAdminSection}
+          />
+        </AdminShell>
+      );
+    }
     return <AdminLoginView onNavigate={navigate} />;
   }
 
@@ -243,6 +285,7 @@ function PaySplitRouter() {
   // ========================================================================
   if (
     authContext &&
+    isCustomerRole(authContext.role) &&
     authContext.onboarding.emailVerified &&
     CUSTOMER_PROTECTED_PATHS.has(pathname)
   ) {

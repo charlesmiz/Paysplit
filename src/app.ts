@@ -2,9 +2,13 @@ import cookieParser from 'cookie-parser';
 import express, { type Express, type Request, type Response } from 'express';
 import { adminAuth } from './lib/firebase-admin.ts';
 import {
+  adminProfileUpdateSchema,
+  changePasswordSchema,
+  closeCustomerAccountSchema,
   extractFieldErrors,
   forgotPasswordSchema,
   loginSchema,
+  notificationPreferencesUpdateSchema,
   profileBasicsSchema,
   profileUpdateSchema,
   registerSchema,
@@ -13,22 +17,28 @@ import {
   verifyEmailTokenSchema,
 } from './lib/validation/auth.ts';
 import {
+  activateSplitRuleSchema,
   adminReconcileSchema,
   adminSandboxDepositSchema,
   allocationPreviewSchema,
+  approveFundingRequestSchema,
   createBeneficiarySchema,
+  createSandboxFundingRequestSchema,
   createSplitRuleSchema,
   createWalletSchema,
   customerReconcileSchema,
   executeSplitSchema,
   initiateBeneficiaryPayoutSchema,
   reconcilePayoutSchema,
+  rejectFundingRequestSchema,
   salaryProfileSchema,
   updateBeneficiarySchema,
   updateSplitRuleSchema,
   updateWalletSchema,
   uuidParamSchema,
   verifyBeneficiaryPayoutSchema,
+  verifyCustomerBankSchema,
+  walletWithdrawSchema,
 } from './lib/validation/finance.ts';
 import {
   simulateLivenessSchema,
@@ -43,10 +53,12 @@ import {
   clearSessionCookie,
   requireAdmin,
   requireAuth,
+  requireCustomer,
   requireFinancialEligibility,
   requireResourceOwner,
   requireVerifiedEmail,
   resolveOptionalAuth,
+  SESSION_COOKIE_NAME,
   setSessionCookie,
   verifyMutationOrigin,
   type AuthRequest,
@@ -54,12 +66,20 @@ import {
 import {
   bootstrapInitialAdministrator,
   getAdminCustomerDetail,
+  getAdminOverviewMetrics,
+  getAdminTestRunDetail,
+  getAdminTransactionDetail,
   hasAnyAdministrator,
   isBootstrapSecretRequired,
+  listAdminTestRuns,
+  listAdminTransactions,
   listCustomersForAdmin,
 } from './modules/admin/admin.service.ts';
 import {
   AuthServiceError,
+  changePasswordForAuthenticatedUser,
+  checkCustomerAccountClosureEligibility,
+  closeCustomerAccount,
   loginWithEmailPassword,
   registerCustomer,
   requestPasswordReset,
@@ -70,6 +90,7 @@ import {
   verifyEmailWithToken,
 } from './modules/auth/auth.service.ts';
 import {
+  activateSplitRule,
   createBeneficiary,
   createSplitRule,
   createWallet,
@@ -82,6 +103,7 @@ import {
   getCustomerAnalytics,
   getCustomerDashboardSummary,
   getSalaryProfile,
+  getSplitRuleDetailWithHistory,
   getTransactionById,
   getWalletDetail,
   listBeneficiaries,
@@ -92,6 +114,7 @@ import {
   updateSplitRule,
   updateWallet,
   upsertSalaryProfile,
+  withdrawFromWalletToSalaryAccount,
 } from './modules/finance/finance.service.ts';
 import { AllocationEngineError } from './modules/allocations/allocation-engine.ts';
 import {
@@ -133,18 +156,45 @@ import {
   SalaryAccountServiceError,
 } from './modules/salary-accounts/salary-account.service.ts';
 import {
+  approveSandboxFundingRequest,
+  createCustomerSandboxFundingRequest,
+  listAdminSandboxFundingRequests,
+  listCustomerSandboxFundingRequests,
+  rejectSandboxFundingRequest,
+  SandboxFundingRequestError,
+} from './modules/salary-accounts/sandbox-funding-request.service.ts';
+import {
   initiateBeneficiaryPayout,
   listAdminPayoutsOverview,
+  listBanksForCustomer,
   listPayoutBanksForAdmin,
   PayoutServiceError,
   reconcileBeneficiaryPayout,
   verifyBeneficiaryForPayout,
+  verifyCustomerBeneficiaryBankAccount,
 } from './modules/payouts/payout.service.ts';
 import {
   getAuthenticatedContextByProfileId,
+  getNotificationPreferencesForUser,
+  updateAdminOwnProfile,
+  updateNotificationPreferencesForUser,
   updateOwnProfile,
 } from './modules/users/users.service.ts';
-import type { CustomerDestinationType } from './shared/types/domain.ts';
+import {
+  buildMonthlySplitSummaryForCustomer,
+  NotificationServiceError,
+  runMonthlySplitSummariesForAdmin,
+  sendMonthlySplitSummaryForCustomer,
+} from './modules/notifications/notification.service.ts';
+import { SchemaMigrationRequiredError } from './db/schema-capabilities.ts';
+import type {
+  AdminMetricsPeriod,
+  AdminTestRunKind,
+  AdminTransactionSourceChannel,
+  CustomerDestinationType,
+  LedgerEntryStatus,
+  SandboxFundingRequestStatus,
+} from './shared/types/domain.ts';
 
 function extractClientIp(req: Request): string {
   const netlifyIp = req.headers['x-nf-client-connection-ip'];
@@ -163,6 +213,7 @@ function handleRouteError(res: Response, error: unknown): void {
     res.status(error.statusCode).json({
       error: error.message,
       code: error.code,
+      ...(error.details ? { details: error.details } : {}),
     });
     return;
   }
@@ -186,6 +237,7 @@ function handleRouteError(res: Response, error: unknown): void {
     res.status(error.statusCode).json({
       error: error.message,
       code: error.code,
+      ...(error.details ? { details: error.details } : {}),
     });
     return;
   }
@@ -219,6 +271,27 @@ function handleRouteError(res: Response, error: unknown): void {
     });
     return;
   }
+  if (error instanceof SandboxFundingRequestError) {
+    res.status(error.statusCode).json({
+      error: error.message,
+      code: error.code,
+    });
+    return;
+  }
+  if (error instanceof NotificationServiceError) {
+    res.status(error.statusCode).json({
+      error: error.message,
+      code: error.code,
+    });
+    return;
+  }
+  if (error instanceof SchemaMigrationRequiredError) {
+    res.status(error.statusCode).json({
+      error: error.message,
+      code: error.code,
+    });
+    return;
+  }
   const message =
     error instanceof Error
       ? redactSensitiveText(error.message)
@@ -229,9 +302,9 @@ function handleRouteError(res: Response, error: unknown): void {
 /**
  * Creates the modular PaySplit Express application without binding a port.
  * Shared identically by:
- * - Local / Cloud Run server (`server.ts`)
- * - Netlify Serverless Function (`netlify/functions/api.ts`)
- * - Supertest integration test suite (`tests/integration.test.ts`)
+ * - Local / Node server (`server.ts`)
+ * - Vercel Serverless Function (`api/index.mjs` -> `dist-api/index.cjs`)
+ * - Supertest integration test suite (`tests/*`)
  */
 export function createExpressApp(): Express {
   const app = express();
@@ -322,6 +395,10 @@ export function createExpressApp(): Express {
     }
 
     try {
+      const priorCookieToken =
+        typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+          ? req.cookies[SESSION_COOKIE_NAME]
+          : undefined;
       const result = await registerCustomer({
         firstName: parsed.data.firstName,
         lastName: parsed.data.lastName,
@@ -332,6 +409,9 @@ export function createExpressApp(): Express {
         clientIp: extractClientIp(req),
       });
 
+      if (priorCookieToken && priorCookieToken !== result.sessionToken) {
+        await revokeSessionToken(priorCookieToken);
+      }
       setSessionCookie(res, result.sessionToken);
       res.status(201).json({
         data: result.context,
@@ -359,6 +439,10 @@ export function createExpressApp(): Express {
     const requireAdminPortal = Boolean(req.body?.adminPortal === true);
 
     try {
+      const priorCookieToken =
+        typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+          ? req.cookies[SESSION_COOKIE_NAME]
+          : undefined;
       const result = await loginWithEmailPassword({
         email: parsed.data.email,
         password: parsed.data.password,
@@ -367,6 +451,9 @@ export function createExpressApp(): Express {
         clientIp: extractClientIp(req),
       });
 
+      if (priorCookieToken && priorCookieToken !== result.sessionToken) {
+        await revokeSessionToken(priorCookieToken);
+      }
       setSessionCookie(res, result.sessionToken);
       res.status(200).json({
         data: result.context,
@@ -394,8 +481,16 @@ export function createExpressApp(): Express {
       const decoded = await adminAuth.verifyIdToken(idToken);
       const context = await syncFirebaseUserAndHydrate(
         decoded,
-        requireAdminPortal,
+        requireAdminPortal ? 'admin' : 'customer',
       );
+      const priorCookieToken =
+        typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+          ? req.cookies[SESSION_COOKIE_NAME]
+          : undefined;
+      if (priorCookieToken) {
+        await revokeSessionToken(priorCookieToken);
+      }
+      clearSessionCookie(res);
       res.status(200).json({ data: context });
     } catch (error) {
       if (error instanceof AuthServiceError) {
@@ -414,8 +509,15 @@ export function createExpressApp(): Express {
     '/api/v1/auth/logout',
     resolveOptionalAuth,
     async (req: AuthRequest, res: Response) => {
+      const cookieToken =
+        typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+          ? req.cookies[SESSION_COOKIE_NAME]
+          : undefined;
       if (req.rawSessionToken) {
         await revokeSessionToken(req.rawSessionToken);
+      }
+      if (cookieToken && cookieToken !== req.rawSessionToken) {
+        await revokeSessionToken(cookieToken);
       }
       clearSessionCookie(res);
       res.status(200).json({ loggedOut: true });
@@ -495,6 +597,7 @@ export function createExpressApp(): Express {
       try {
         const result = await requestPasswordReset({
           email: parsed.data.email,
+          adminPortal: Boolean(parsed.data.adminPortal),
           origin: req.headers.origin,
           clientIp: extractClientIp(req),
         });
@@ -502,6 +605,40 @@ export function createExpressApp(): Express {
           ...result,
           message:
             'If an account exists for that email address, a password reset link has been sent.',
+        });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/admin/forgot-password',
+    async (req: AuthRequest, res: Response) => {
+      const parsed = forgotPasswordSchema.safeParse({
+        ...(req.body ?? {}),
+        adminPortal: true,
+      });
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Enter a valid email address.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const result = await requestPasswordReset({
+          email: parsed.data.email,
+          adminPortal: true,
+          origin: req.headers.origin,
+          clientIp: extractClientIp(req),
+        });
+        res.status(200).json({
+          ...result,
+          message:
+            'If an administrator account exists for that email address, a password reset link has been sent.',
         });
       } catch (error) {
         handleRouteError(res, error);
@@ -597,9 +734,204 @@ export function createExpressApp(): Express {
     },
   );
 
+  app.get(
+    '/api/v1/profile/notifications',
+    requireAuth,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const prefs = await getNotificationPreferencesForUser({
+          profileId: req.authContext!.profile.id,
+          role: req.authContext!.role,
+        });
+        res.status(200).json({ data: prefs });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/v1/profile/notifications',
+    requireAuth,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = notificationPreferencesUpdateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review your notification preferences.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const prefs = await updateNotificationPreferencesForUser(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          parsed.data,
+        );
+        res.status(200).json({ data: prefs });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // FR-24: Customer Monthly Split Summary (actual executed activity only + duplicate-send prevention)
+  app.get(
+    '/api/v1/notifications/monthly-summary',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const month =
+        typeof req.query['month'] === 'string' && req.query['month'].trim()
+          ? req.query['month'].trim()
+          : undefined;
+      try {
+        const summary = await buildMonthlySplitSummaryForCustomer(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          { month },
+        );
+        res.status(200).json({ data: summary });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/notifications/monthly-summary/send',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const actor = {
+        profileId: req.authContext!.profile.id,
+        role: req.authContext!.role,
+      };
+      const rate = await consumeDbRateLimit(
+        `monthly-summary-send:${actor.profileId}`,
+        10,
+        15 * 60_000,
+      );
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Too many monthly summary email requests. Please wait before trying again.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      const month =
+        typeof req.body?.month === 'string' && req.body.month.trim()
+          ? req.body.month.trim()
+          : undefined;
+
+      try {
+        const result = await sendMonthlySplitSummaryForCustomer(actor, {
+          month,
+        });
+        res.status(200).json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // FR-26: Authenticated customer password change (strictly customer portal; separate from admin)
+  app.post(
+    '/api/v1/profile/change-password',
+    requireAuth,
+    requireCustomer,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = changePasswordSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review your password change fields.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const result = await changePasswordForAuthenticatedUser({
+          profileId: req.authContext!.profile.id,
+          role: req.authContext!.role,
+          currentPassword: parsed.data.currentPassword,
+          newPassword: parsed.data.newPassword,
+          currentSessionToken: req.rawSessionToken,
+        });
+        res.status(200).json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // FR-26: Safe customer account closure eligibility check & execution
+  app.get(
+    '/api/v1/profile/closure-check',
+    requireAuth,
+    requireCustomer,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const check = await checkCustomerAccountClosureEligibility({
+          profileId: req.authContext!.profile.id,
+          role: req.authContext!.role,
+        });
+        res.status(200).json({ data: check });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/profile/close-account',
+    requireAuth,
+    requireCustomer,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = closeCustomerAccountSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review your account closure confirmation fields.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const result = await closeCustomerAccount(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          parsed.data,
+        );
+        clearSessionCookie(res);
+        res.status(200).json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
   app.post(
     '/api/v1/onboarding/profile-basics',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = profileBasicsSchema.safeParse(req.body);
@@ -630,6 +962,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/onboarding/skip-profile-basics',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -651,6 +984,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/kyc/status',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -668,6 +1002,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/kyc/identity/start',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = startIdentityVerificationSchema.safeParse(req.body);
@@ -698,6 +1033,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/kyc/identity/verify',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = submitNigerianIdentitySchema.safeParse(req.body);
@@ -728,6 +1064,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/kyc/challenge/verify',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = submitChallengeSchema.safeParse(req.body);
@@ -758,6 +1095,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/kyc/liveness/start',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -788,6 +1126,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/kyc/liveness/session',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -808,6 +1147,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/kyc/liveness/simulate',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = simulateLivenessSchema.safeParse(req.body);
@@ -841,13 +1181,14 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/kyc/liveness/submit',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = submitLivenessSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
           error:
-            'Provide your verified identity confirmation (BVN, NIN, Nigerian Passport, or passport document image) and biometric verification data.',
+            'Provide your verified Nigerian BVN or NIN confirmation and biometric verification data.',
           code: 'VALIDATION_ERROR',
           fieldErrors: extractFieldErrors(parsed.error),
         });
@@ -872,6 +1213,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/kyc/refresh',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -961,6 +1303,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/salary-account',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -978,6 +1321,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/salary-account/provision',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -995,6 +1339,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/salary-account/refresh',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1014,6 +1359,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/salary-account/reconcile',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = customerReconcileSchema.safeParse(req.body ?? {});
@@ -1062,6 +1408,76 @@ export function createExpressApp(): Express {
     },
   );
 
+  // Customer Sandbox Funding Requests (Simulated Pay-In request queue)
+  app.get(
+    '/api/v1/sandbox-funding-requests',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const data = await listCustomerSandboxFundingRequests({
+          profileId: req.authContext!.profile.id,
+          role: req.authContext!.role,
+        });
+        res.status(200).json({ data });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/sandbox-funding-requests',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = createSandboxFundingRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review the sandbox funding request amount and reason.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      const actor = {
+        profileId: req.authContext!.profile.id,
+        role: req.authContext!.role,
+      };
+      const rate = await consumeDbRateLimit(
+        `sandbox-funding-req-cust:${actor.profileId}`,
+        20,
+        15 * 60_000,
+      );
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Too many sandbox funding requests. Please wait before submitting another request.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      const amountMinor =
+        parsed.data.amountMinor ??
+        Math.round((parsed.data.amountNgn ?? 0) * 100);
+
+      try {
+        const created = await createCustomerSandboxFundingRequest(actor, {
+          amountMinor,
+          reason: parsed.data.reason,
+        });
+        res.status(201).json({ data: created });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
   // HePaid incoming payment webhook receiver (strict raw-body HMAC-SHA256 verification)
   app.post('/api/v1/webhooks/hepaid', async (req: Request, res: Response) => {
     const rate = await consumeDbRateLimit(
@@ -1099,6 +1515,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/dashboard/summary',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1116,13 +1533,36 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/analytics',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
+      const periodRaw =
+        typeof req.query['period'] === 'string'
+          ? req.query['period'].trim().toLowerCase()
+          : undefined;
+      const validPeriods = ['3m', '6m', '12m', 'custom'] as const;
+      const period = validPeriods.includes(
+        periodRaw as (typeof validPeriods)[number],
+      )
+        ? (periodRaw as (typeof validPeriods)[number])
+        : undefined;
+      const dateFrom =
+        typeof req.query['dateFrom'] === 'string' && req.query['dateFrom'].trim()
+          ? req.query['dateFrom'].trim()
+          : undefined;
+      const dateTo =
+        typeof req.query['dateTo'] === 'string' && req.query['dateTo'].trim()
+          ? req.query['dateTo'].trim()
+          : undefined;
+
       try {
-        const analytics = await getCustomerAnalytics({
-          profileId: req.authContext!.profile.id,
-          role: req.authContext!.role,
-        });
+        const analytics = await getCustomerAnalytics(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          { period, dateFrom, dateTo },
+        );
         res.status(200).json({ data: analytics });
       } catch (error) {
         handleRouteError(res, error);
@@ -1133,6 +1573,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/salary-profile',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1150,6 +1591,7 @@ export function createExpressApp(): Express {
   app.put(
     '/api/v1/salary-profile',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = salaryProfileSchema.safeParse(req.body);
@@ -1181,6 +1623,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/transactions',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const destRaw =
@@ -1200,6 +1643,26 @@ export function createExpressApp(): Express {
         : undefined;
       const search =
         typeof req.query['search'] === 'string' ? req.query['search'] : undefined;
+      const statusRaw =
+        typeof req.query['status'] === 'string'
+          ? req.query['status'].trim().toLowerCase()
+          : undefined;
+      const validStatuses: LedgerEntryStatus[] = [
+        'confirmed',
+        'pending',
+        'failed',
+      ];
+      const status = validStatuses.includes(statusRaw as LedgerEntryStatus)
+        ? (statusRaw as LedgerEntryStatus)
+        : undefined;
+      const dateFrom =
+        typeof req.query['dateFrom'] === 'string' && req.query['dateFrom'].trim()
+          ? req.query['dateFrom'].trim()
+          : undefined;
+      const dateTo =
+        typeof req.query['dateTo'] === 'string' && req.query['dateTo'].trim()
+          ? req.query['dateTo'].trim()
+          : undefined;
       const parsedLimit =
         typeof req.query['limit'] === 'string'
           ? Number.parseInt(req.query['limit'], 10)
@@ -1217,6 +1680,9 @@ export function createExpressApp(): Express {
           },
           {
             destinationType,
+            status,
+            dateFrom,
+            dateTo,
             search,
             limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
             offset: Number.isFinite(parsedOffset) ? parsedOffset : undefined,
@@ -1235,13 +1701,61 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/transactions/export',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
+      const destRaw =
+        typeof req.query['destinationType'] === 'string'
+          ? req.query['destinationType']
+          : undefined;
+      const validDests: CustomerDestinationType[] = [
+        'salary_account',
+        'wallet',
+        'beneficiary_reserve',
+        'beneficiary',
+      ];
+      const destinationType = validDests.includes(
+        destRaw as CustomerDestinationType,
+      )
+        ? (destRaw as CustomerDestinationType)
+        : undefined;
+      const search =
+        typeof req.query['search'] === 'string' ? req.query['search'] : undefined;
+      const statusRaw =
+        typeof req.query['status'] === 'string'
+          ? req.query['status'].trim().toLowerCase()
+          : undefined;
+      const validStatuses: LedgerEntryStatus[] = [
+        'confirmed',
+        'pending',
+        'failed',
+      ];
+      const status = validStatuses.includes(statusRaw as LedgerEntryStatus)
+        ? (statusRaw as LedgerEntryStatus)
+        : undefined;
+      const dateFrom =
+        typeof req.query['dateFrom'] === 'string' && req.query['dateFrom'].trim()
+          ? req.query['dateFrom'].trim()
+          : undefined;
+      const dateTo =
+        typeof req.query['dateTo'] === 'string' && req.query['dateTo'].trim()
+          ? req.query['dateTo'].trim()
+          : undefined;
+
       try {
-        const csv = await exportTransactionsCsv({
-          profileId: req.authContext!.profile.id,
-          role: req.authContext!.role,
-        });
+        const csv = await exportTransactionsCsv(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          {
+            destinationType,
+            status,
+            dateFrom,
+            dateTo,
+            search,
+          },
+        );
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader(
           'Content-Disposition',
@@ -1257,6 +1771,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/transactions/:transactionId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1278,6 +1793,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/wallets',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1295,6 +1811,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/wallets',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = createWalletSchema.safeParse(req.body);
@@ -1325,6 +1842,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/wallets/:walletId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1345,6 +1863,7 @@ export function createExpressApp(): Express {
   app.patch(
     '/api/v1/wallets/:walletId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = updateWalletSchema.safeParse(req.body);
@@ -1373,9 +1892,93 @@ export function createExpressApp(): Express {
     },
   );
 
+  app.post(
+    '/api/v1/wallets/:walletId/withdraw',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const idCheck = uuidParamSchema.safeParse(
+        String(req.params['walletId'] ?? ''),
+      );
+      if (!idCheck.success) {
+        res.status(400).json({
+          error: 'Provide a valid wallet UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const headerIdempotencyKey =
+        typeof req.headers['idempotency-key'] === 'string' &&
+        req.headers['idempotency-key'].trim().length > 0
+          ? req.headers['idempotency-key'].trim()
+          : undefined;
+      const bodyWithKey =
+        req.body && typeof req.body === 'object'
+          ? {
+              ...(req.body as Record<string, unknown>),
+              ...((req.body as Record<string, unknown>)['idempotencyKey'] ===
+                undefined && headerIdempotencyKey
+                ? { idempotencyKey: headerIdempotencyKey }
+                : {}),
+            }
+          : headerIdempotencyKey
+            ? { idempotencyKey: headerIdempotencyKey }
+            : {};
+
+      const parsed = walletWithdrawSchema.safeParse(bodyWithKey);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review the wallet withdrawal amount and narration.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      const actor = {
+        profileId: req.authContext!.profile.id,
+        role: req.authContext!.role,
+      };
+      const rate = await consumeDbRateLimit(
+        `wallet-withdraw:${actor.profileId}`,
+        20,
+        60_000,
+      );
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+        res.status(429).json({
+          error: 'Too many wallet withdrawal requests. Please wait a moment.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      try {
+        const result = await withdrawFromWalletToSalaryAccount(
+          actor,
+          idCheck.data,
+          {
+            amountNgn: parsed.data.amountNgn,
+            amountMinor: parsed.data.amountMinor,
+            narration: parsed.data.narration || undefined,
+            idempotencyKey: parsed.data.idempotencyKey,
+          },
+        );
+        res
+          .status(result.idempotencyStatus === 'already_executed' ? 200 : 201)
+          .json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
   app.delete(
     '/api/v1/wallets/:walletId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1393,10 +1996,59 @@ export function createExpressApp(): Express {
     },
   );
 
+  // Customer Bank Directory & Account Lookup (PRD v1.2 FR-12)
+  app.get(
+    '/api/v1/banks',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const result = await listBanksForCustomer({
+          profileId: req.authContext!.profile.id,
+          role: req.authContext!.role,
+        });
+        res.status(200).json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/beneficiaries/verify-bank',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = verifyCustomerBankSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Provide a valid Nigerian bank code and 10-digit account number.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const verification = await verifyCustomerBeneficiaryBankAccount(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          parsed.data,
+        );
+        res.status(200).json({ data: verification });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
   // Beneficiaries
   app.get(
     '/api/v1/beneficiaries',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1414,6 +2066,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/beneficiaries',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = createBeneficiarySchema.safeParse(req.body);
@@ -1444,6 +2097,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/beneficiaries/:beneficiaryId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1464,6 +2118,7 @@ export function createExpressApp(): Express {
   app.patch(
     '/api/v1/beneficiaries/:beneficiaryId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = updateBeneficiarySchema.safeParse(req.body);
@@ -1495,6 +2150,7 @@ export function createExpressApp(): Express {
   app.delete(
     '/api/v1/beneficiaries/:beneficiaryId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1512,18 +2168,141 @@ export function createExpressApp(): Express {
     },
   );
 
-  // Split Rules
+  // Split Rules (FR-06, FR-14, FR-15, FR-16, FR-17)
   app.get(
     '/api/v1/split-rules',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
+      const statusRaw =
+        typeof req.query['status'] === 'string'
+          ? req.query['status'].trim().toLowerCase()
+          : undefined;
+      const status =
+        statusRaw === 'draft' || statusRaw === 'active' || statusRaw === 'paused'
+          ? statusRaw
+          : undefined;
+      const destRaw =
+        typeof req.query['destinationType'] === 'string'
+          ? req.query['destinationType'].trim().toLowerCase()
+          : undefined;
+      const destinationType =
+        destRaw === 'wallet' || destRaw === 'beneficiary' ? destRaw : undefined;
+      const methodRaw =
+        typeof req.query['allocationMethod'] === 'string'
+          ? req.query['allocationMethod'].trim().toLowerCase()
+          : undefined;
+      const allocationMethod =
+        methodRaw === 'fixed' || methodRaw === 'percentage'
+          ? methodRaw
+          : undefined;
+      const search =
+        typeof req.query['search'] === 'string' ? req.query['search'] : undefined;
+
       try {
-        const data = await listSplitRules({
-          profileId: req.authContext!.profile.id,
-          role: req.authContext!.role,
-        });
+        const data = await listSplitRules(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          { status, destinationType, allocationMethod, search },
+        );
         res.status(200).json({ data });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.get(
+    '/api/v1/split-rules/:ruleId',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const idCheck = uuidParamSchema.safeParse(
+        String(req.params['ruleId'] ?? ''),
+      );
+      if (!idCheck.success) {
+        res.status(400).json({
+          error: 'Provide a valid split rule UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const parsedLimit =
+        typeof req.query['limit'] === 'string'
+          ? Number.parseInt(req.query['limit'], 10)
+          : undefined;
+      const parsedOffset =
+        typeof req.query['offset'] === 'string'
+          ? Number.parseInt(req.query['offset'], 10)
+          : undefined;
+
+      try {
+        const data = await getSplitRuleDetailWithHistory(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          idCheck.data,
+          {
+            limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+            offset: Number.isFinite(parsedOffset) ? parsedOffset : undefined,
+          },
+        );
+        res.status(200).json({ data });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.get(
+    '/api/v1/split-rules/:ruleId/history',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const idCheck = uuidParamSchema.safeParse(
+        String(req.params['ruleId'] ?? ''),
+      );
+      if (!idCheck.success) {
+        res.status(400).json({
+          error: 'Provide a valid split rule UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const parsedLimit =
+        typeof req.query['limit'] === 'string'
+          ? Number.parseInt(req.query['limit'], 10)
+          : undefined;
+      const parsedOffset =
+        typeof req.query['offset'] === 'string'
+          ? Number.parseInt(req.query['offset'], 10)
+          : undefined;
+
+      try {
+        const data = await getSplitRuleDetailWithHistory(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          idCheck.data,
+          {
+            limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+            offset: Number.isFinite(parsedOffset) ? parsedOffset : undefined,
+          },
+        );
+        res.status(200).json({
+          data: data.history,
+          pagination: data.pagination,
+          rule: data.rule,
+        });
       } catch (error) {
         handleRouteError(res, error);
       }
@@ -1533,6 +2312,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/split-rules',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = createSplitRuleSchema.safeParse(req.body);
@@ -1560,9 +2340,54 @@ export function createExpressApp(): Express {
     },
   );
 
+  app.post(
+    '/api/v1/split-rules/:ruleId/activate',
+    requireAuth,
+    requireCustomer,
+    requireVerifiedEmail,
+    async (req: AuthRequest, res: Response) => {
+      const idCheck = uuidParamSchema.safeParse(
+        String(req.params['ruleId'] ?? ''),
+      );
+      if (!idCheck.success) {
+        res.status(400).json({
+          error: 'Provide a valid split rule UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const parsed = activateSplitRuleSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error:
+            'Please review your split rule and explicitly confirm activation.',
+          code: 'ACTIVATION_CONFIRMATION_REQUIRED',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const data = await activateSplitRule(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          idCheck.data,
+          parsed.data,
+        );
+        res.status(200).json({ data });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
   app.patch(
     '/api/v1/split-rules/:ruleId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       const parsed = updateSplitRuleSchema.safeParse(req.body);
@@ -1594,6 +2419,7 @@ export function createExpressApp(): Express {
   app.delete(
     '/api/v1/split-rules/:ruleId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1616,6 +2442,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/allocations/preview',
     requireAuth,
+    requireCustomer,
     async (req: AuthRequest, res: Response) => {
       const parsed = allocationPreviewSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -1646,6 +2473,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/allocations/executions',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1663,6 +2491,7 @@ export function createExpressApp(): Express {
   app.get(
     '/api/v1/allocations/executions/:executionId',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     async (req: AuthRequest, res: Response) => {
       try {
@@ -1686,6 +2515,7 @@ export function createExpressApp(): Express {
   app.post(
     '/api/v1/financial/execute-split',
     requireAuth,
+    requireCustomer,
     requireVerifiedEmail,
     requireFinancialEligibility,
     async (req: AuthRequest, res: Response) => {
@@ -1782,6 +2612,10 @@ export function createExpressApp(): Express {
           clientIp: extractClientIp(req),
         });
 
+        const priorCookieToken =
+          typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+            ? req.cookies[SESSION_COOKIE_NAME]
+            : undefined;
         const loginResult = await loginWithEmailPassword({
           email: parsed.data.email,
           password: parsed.data.password,
@@ -1790,11 +2624,74 @@ export function createExpressApp(): Express {
           clientIp: extractClientIp(req),
         });
 
+        if (priorCookieToken && priorCookieToken !== loginResult.sessionToken) {
+          await revokeSessionToken(priorCookieToken);
+        }
         setSessionCookie(res, loginResult.sessionToken);
         res.status(201).json({
           data: loginResult.context,
           sessionToken: loginResult.sessionToken,
         });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/v1/admin/profile',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = adminProfileUpdateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review the administrator profile fields.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const updated = await updateAdminOwnProfile(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          parsed.data,
+        );
+        res.status(200).json({ data: updated });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/admin/change-password',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const parsed = changePasswordSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review your password change fields.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      try {
+        const result = await changePasswordForAuthenticatedUser({
+          profileId: req.authContext!.profile.id,
+          role: req.authContext!.role,
+          currentPassword: parsed.data.currentPassword,
+          newPassword: parsed.data.newPassword,
+          currentSessionToken: req.rawSessionToken,
+        });
+        res.status(200).json({ data: result });
       } catch (error) {
         handleRouteError(res, error);
       }
@@ -1836,6 +2733,323 @@ export function createExpressApp(): Express {
           return;
         }
         res.status(200).json({ data: detail });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // FR-29: Period-bounded database-backed Admin Overview metrics
+  app.get(
+    '/api/v1/admin/overview-metrics',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const periodRaw =
+        typeof req.query['period'] === 'string'
+          ? req.query['period'].trim().toLowerCase()
+          : '30d';
+      const validPeriods: AdminMetricsPeriod[] = ['7d', '30d', '90d', 'all'];
+      if (!validPeriods.includes(periodRaw as AdminMetricsPeriod)) {
+        res.status(400).json({
+          error: 'Invalid period filter. Expected 7d, 30d, 90d, or all.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      try {
+        const data = await getAdminOverviewMetrics(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          { period: periodRaw as AdminMetricsPeriod },
+        );
+        res.status(200).json({ data });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // FR-31: Platform-wide read-only Admin Transactions explorer & audit detail
+  app.get(
+    '/api/v1/admin/transactions',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const search =
+        typeof req.query['search'] === 'string' ? req.query['search'] : undefined;
+      const profileIdRaw =
+        typeof req.query['profileId'] === 'string' && req.query['profileId'].trim()
+          ? req.query['profileId'].trim()
+          : undefined;
+      if (profileIdRaw && !uuidParamSchema.safeParse(profileIdRaw).success) {
+        res.status(400).json({
+          error: 'Provide a valid customer profile UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const category =
+        typeof req.query['category'] === 'string' && req.query['category'].trim()
+          ? req.query['category'].trim()
+          : undefined;
+
+      const statusRaw =
+        typeof req.query['status'] === 'string' && req.query['status'].trim()
+          ? req.query['status'].trim().toLowerCase()
+          : undefined;
+      const validStatuses: LedgerEntryStatus[] = ['confirmed', 'pending', 'failed'];
+      if (statusRaw && !validStatuses.includes(statusRaw as LedgerEntryStatus)) {
+        res.status(400).json({
+          error: 'Invalid status filter. Expected confirmed, pending, or failed.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const sourceRaw =
+        typeof req.query['sourceChannel'] === 'string' &&
+        req.query['sourceChannel'].trim()
+          ? req.query['sourceChannel'].trim().toLowerCase()
+          : undefined;
+      const validSources: AdminTransactionSourceChannel[] = [
+        'provider',
+        'sandbox_simulated',
+        'internal',
+      ];
+      if (
+        sourceRaw &&
+        !validSources.includes(sourceRaw as AdminTransactionSourceChannel)
+      ) {
+        res.status(400).json({
+          error:
+            'Invalid sourceChannel filter. Expected provider, sandbox_simulated, or internal.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const dateFrom =
+        typeof req.query['dateFrom'] === 'string' && req.query['dateFrom'].trim()
+          ? req.query['dateFrom'].trim()
+          : undefined;
+      const dateTo =
+        typeof req.query['dateTo'] === 'string' && req.query['dateTo'].trim()
+          ? req.query['dateTo'].trim()
+          : undefined;
+
+      const pageRaw = Number(req.query['page'] ?? 1);
+      const pageSizeRaw = Number(req.query['pageSize'] ?? 20);
+      const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
+      const pageSize =
+        Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
+          ? Math.min(100, Math.floor(pageSizeRaw))
+          : 20;
+
+      try {
+        const data = await listAdminTransactions(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          {
+            search,
+            profileId: profileIdRaw,
+            category,
+            status: statusRaw as LedgerEntryStatus | undefined,
+            sourceChannel: sourceRaw as AdminTransactionSourceChannel | undefined,
+            dateFrom,
+            dateTo,
+            page,
+            pageSize,
+          },
+        );
+        res.status(200).json({ data });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.get(
+    '/api/v1/admin/transactions/:transactionId',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const idCheck = uuidParamSchema.safeParse(
+        String(req.params['transactionId'] ?? ''),
+      );
+      if (!idCheck.success) {
+        res.status(400).json({
+          error: 'Provide a valid transaction UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      try {
+        const detail = await getAdminTransactionDetail(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          idCheck.data,
+        );
+        if (!detail) {
+          res.status(404).json({ error: 'Transaction record not found.' });
+          return;
+        }
+        res.status(200).json({ data: detail });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // FR-32: Sandbox Test Runs & Activity History + eligible-customer simulator context
+  app.get(
+    '/api/v1/admin/test-runs',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const kindRaw =
+        typeof req.query['kind'] === 'string' && req.query['kind'].trim()
+          ? req.query['kind'].trim().toLowerCase()
+          : undefined;
+      const validKinds: AdminTestRunKind[] = [
+        'simulated_pay_in',
+        'funding_request',
+        'sandbox_payout',
+      ];
+      if (kindRaw && !validKinds.includes(kindRaw as AdminTestRunKind)) {
+        res.status(400).json({
+          error:
+            'Invalid kind filter. Expected simulated_pay_in, funding_request, or sandbox_payout.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const profileIdRaw =
+        typeof req.query['profileId'] === 'string' && req.query['profileId'].trim()
+          ? req.query['profileId'].trim()
+          : undefined;
+      if (profileIdRaw && !uuidParamSchema.safeParse(profileIdRaw).success) {
+        res.status(400).json({
+          error: 'Provide a valid customer profile UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const search =
+        typeof req.query['search'] === 'string' && req.query['search'].trim()
+          ? req.query['search'].trim()
+          : undefined;
+
+      try {
+        const data = await listAdminTestRuns(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          {
+            kind: kindRaw as AdminTestRunKind | undefined,
+            profileId: profileIdRaw,
+            search,
+          },
+        );
+        res.status(200).json({ data });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.get(
+    '/api/v1/admin/test-runs/:runId',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const runId = String(req.params['runId'] ?? '').trim();
+      if (!runId) {
+        res.status(400).json({
+          error: 'Provide a valid test run identifier.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      try {
+        const detail = await getAdminTestRunDetail(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          runId,
+        );
+        if (!detail) {
+          res.status(404).json({ error: 'Sandbox test run not found.' });
+          return;
+        }
+        res.status(200).json({ data: detail });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // FR-24: Admin trigger for Monthly Split Summary batch/single delivery (respects preferences & deduplication)
+  app.post(
+    '/api/v1/admin/notifications/monthly-summary/run',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const actor = {
+        profileId: req.authContext!.profile.id,
+        role: req.authContext!.role,
+      };
+      const rate = await consumeDbRateLimit(
+        `admin-monthly-summary-run:${actor.profileId}`,
+        10,
+        15 * 60_000,
+      );
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Too many monthly summary batch requests. Please wait before running again.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      const month =
+        typeof req.body?.month === 'string' && req.body.month.trim()
+          ? req.body.month.trim()
+          : undefined;
+      const profileId =
+        typeof req.body?.profileId === 'string' && req.body.profileId.trim()
+          ? req.body.profileId.trim()
+          : undefined;
+      if (profileId && !uuidParamSchema.safeParse(profileId).success) {
+        res.status(400).json({
+          error: 'Provide a valid customer profile UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      try {
+        const data = await runMonthlySplitSummariesForAdmin(actor, {
+          month,
+          profileId,
+        });
+        res.status(200).json({ data });
       } catch (error) {
         handleRouteError(res, error);
       }
@@ -1934,6 +3148,162 @@ export function createExpressApp(): Express {
           narration: parsed.data.narration,
         });
         res.status(201).json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  // Admin Sandbox Funding Requests Review Queue
+  app.get(
+    '/api/v1/admin/funding-requests',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const statusRaw =
+        typeof req.query['status'] === 'string'
+          ? req.query['status'].trim().toLowerCase()
+          : undefined;
+      const validStatuses: SandboxFundingRequestStatus[] = [
+        'pending',
+        'approved',
+        'rejected',
+        'credited',
+      ];
+      if (
+        statusRaw &&
+        !validStatuses.includes(statusRaw as SandboxFundingRequestStatus)
+      ) {
+        res.status(400).json({
+          error:
+            'Invalid status filter. Expected pending, approved, rejected, or credited.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      try {
+        const overview = await listAdminSandboxFundingRequests(
+          {
+            profileId: req.authContext!.profile.id,
+            role: req.authContext!.role,
+          },
+          statusRaw
+            ? { status: statusRaw as SandboxFundingRequestStatus }
+            : undefined,
+        );
+        res.status(200).json({ data: overview });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/admin/funding-requests/:requestId/approve',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const idCheck = uuidParamSchema.safeParse(
+        String(req.params['requestId'] ?? ''),
+      );
+      if (!idCheck.success) {
+        res.status(400).json({
+          error: 'Provide a valid funding request UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const parsed = approveFundingRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error:
+            'Approval requests do not accept client-supplied amount or account overrides.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      const actor = {
+        profileId: req.authContext!.profile.id,
+        role: req.authContext!.role,
+      };
+      const rate = await consumeDbRateLimit(
+        `admin-funding-approve:${actor.profileId}`,
+        30,
+        15 * 60_000,
+      );
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Too many approval requests. Please wait before reviewing another funding request.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      try {
+        const result = await approveSandboxFundingRequest(actor, idCheck.data);
+        res.status(200).json({ data: result });
+      } catch (error) {
+        handleRouteError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/admin/funding-requests/:requestId/reject',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      const idCheck = uuidParamSchema.safeParse(
+        String(req.params['requestId'] ?? ''),
+      );
+      if (!idCheck.success) {
+        res.status(400).json({
+          error: 'Provide a valid funding request UUID.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const parsed = rejectFundingRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please review the optional rejection reason.',
+          code: 'VALIDATION_ERROR',
+          fieldErrors: extractFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      const actor = {
+        profileId: req.authContext!.profile.id,
+        role: req.authContext!.role,
+      };
+      const rate = await consumeDbRateLimit(
+        `admin-funding-reject:${actor.profileId}`,
+        30,
+        15 * 60_000,
+      );
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Too many rejection requests. Please wait before reviewing another funding request.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      try {
+        const updated = await rejectSandboxFundingRequest(actor, idCheck.data, {
+          rejectionReason: parsed.data.rejectionReason || undefined,
+        });
+        res.status(200).json({ data: updated });
       } catch (error) {
         handleRouteError(res, error);
       }

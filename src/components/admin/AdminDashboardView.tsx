@@ -8,19 +8,27 @@ import {
   Clock,
   Eye,
   FlaskConical,
+  KeyRound,
   RefreshCw,
   Search,
   ShieldCheck,
   Users,
   Wallet,
 } from 'lucide-react';
+import { AdminFundingRequestsPanel } from './AdminFundingRequestsPanel.tsx';
 import { AdminPayoutsPanel } from './AdminPayoutsPanel.tsx';
+import { AdminTestRunsPanel } from './AdminTestRunsPanel.tsx';
+import { AdminTransactionsPanel } from './AdminTransactionsPanel.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { ApiRequestError, authApi } from '../../lib/api-client.ts';
 import type {
   AdminCustomerDetailDTO,
   AdminCustomerOverviewDTO,
+  AdminMetricsPeriod,
+  AdminOverviewMetricsDTO,
   AdminRecentInflowDTO,
+  AdminSection,
+  AllocationExecutionResponseDTO,
 } from '../../shared/types/domain.ts';
 import {
   formatDateTime,
@@ -41,7 +49,6 @@ import {
 } from '../ui/primitives.tsx';
 import { getWalletPastelTheme } from '../ui/walletTheme.tsx';
 
-type AdminSection = 'overview' | 'payouts' | 'users' | 'settings';
 type CustomerDetailTab =
   | 'transactions'
   | 'splits'
@@ -67,7 +74,7 @@ export function AdminDashboardView({
   activeSection?: AdminSection;
   onSelectSection?: (section: AdminSection) => void;
 }) {
-  const { authContext } = useAuth();
+  const { authContext, setAuthContext } = useAuth();
 
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -86,6 +93,14 @@ export function AdminDashboardView({
     activeSalaryAccounts: 0,
     totalConfirmedInflowsMinor: 0,
   });
+
+  // FR-29: Real DB-backed period-bounded platform overview metrics
+  const [metricsPeriod, setMetricsPeriod] =
+    React.useState<AdminMetricsPeriod>('30d');
+  const [overviewMetrics, setOverviewMetrics] =
+    React.useState<AdminOverviewMetricsDTO | null>(null);
+  const [metricsLoading, setMetricsLoading] = React.useState(true);
+  const [metricsError, setMetricsError] = React.useState<string | null>(null);
 
   // Overview table search filters (P56)
   const [overviewUserSearch, setOverviewUserSearch] = React.useState('');
@@ -138,7 +153,44 @@ export function AdminDashboardView({
     tone: 'success' | 'error';
     title: string;
     message: string;
+    autoExecution?: AllocationExecutionResponseDTO | null;
   } | null>(null);
+
+  // FR-33: Editable Admin Profile & Password Change state
+  const [adminFirstName, setAdminFirstName] = React.useState(
+    authContext?.profile.firstName ?? '',
+  );
+  const [adminLastName, setAdminLastName] = React.useState(
+    authContext?.profile.lastName ?? '',
+  );
+  const [adminPhone, setAdminPhone] = React.useState(
+    authContext?.profile.phoneNumber ?? '',
+  );
+  const [adminProfileSaving, setAdminProfileSaving] = React.useState(false);
+  const [adminProfileNotice, setAdminProfileNotice] = React.useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  const [adminCurrPwd, setAdminCurrPwd] = React.useState('');
+  const [adminNewPwd, setAdminNewPwd] = React.useState('');
+  const [adminConfirmPwd, setAdminConfirmPwd] = React.useState('');
+  const [adminPwdSaving, setAdminPwdSaving] = React.useState(false);
+  const [adminPwdNotice, setAdminPwdNotice] = React.useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  React.useEffect(() => {
+    if (!authContext) return;
+    setAdminFirstName(authContext.profile.firstName);
+    setAdminLastName(authContext.profile.lastName);
+    setAdminPhone(authContext.profile.phoneNumber ?? '');
+  }, [
+    authContext?.profile.firstName,
+    authContext?.profile.lastName,
+    authContext?.profile.phoneNumber,
+  ]);
 
   const loadDirectory = React.useCallback(async () => {
     setLoading(true);
@@ -159,9 +211,33 @@ export function AdminDashboardView({
     }
   }, []);
 
+  const loadOverviewMetrics = React.useCallback(
+    async (period: AdminMetricsPeriod) => {
+      setMetricsLoading(true);
+      setMetricsError(null);
+      try {
+        const res = await authApi.getAdminOverviewMetrics(period);
+        setOverviewMetrics(res.data);
+      } catch (err) {
+        setMetricsError(
+          err instanceof ApiRequestError
+            ? err.message
+            : 'Unable to load platform overview metrics.',
+        );
+      } finally {
+        setMetricsLoading(false);
+      }
+    },
+    [],
+  );
+
   React.useEffect(() => {
     void loadDirectory();
   }, [loadDirectory]);
+
+  React.useEffect(() => {
+    void loadOverviewMetrics(metricsPeriod);
+  }, [loadOverviewMetrics, metricsPeriod]);
 
   // Clear detail view when switching top-level admin sections
   React.useEffect(() => {
@@ -297,8 +373,13 @@ export function AdminDashboardView({
       });
       setSimNotice({
         tone: 'success',
-        title: 'Simulated Pay-In Recorded (Not an Actual HePaid Payment)',
-        message: `Credited ${formatNgnFromMinor(res.data.amountMinor)} to the customer's PaySplit ledger (Ref: ${res.data.providerTransactionRef}). Split allocation was NOT auto-executed — customer can review and execute splits manually.`,
+        title: res.data.splitAutoExecuted
+          ? 'Simulated Pay-In Credited & Split Rules Auto-Executed'
+          : 'Simulated Pay-In Recorded (Not an Actual HePaid Payment)',
+        message: res.data.splitAutoExecuted
+          ? `Credited ${formatNgnFromMinor(res.data.amountMinor)} (Ref: ${res.data.providerTransactionRef}) and automatically executed the customer's active split rules.`
+          : `Credited ${formatNgnFromMinor(res.data.amountMinor)} to the customer's PaySplit ledger (Ref: ${res.data.providerTransactionRef}). No active split rules were configured to auto-execute.`,
+        autoExecution: res.data.autoExecution ?? null,
       });
       setSimReference(`SIM-PAY-${Date.now().toString(36).toUpperCase()}`);
       await loadDirectory();
@@ -315,6 +396,85 @@ export function AdminDashboardView({
       });
     } finally {
       setSimSubmitting(false);
+    }
+  };
+
+  const handleSaveAdminProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminProfileNotice(null);
+    if (!adminFirstName.trim() || !adminLastName.trim()) {
+      setAdminProfileNotice({
+        tone: 'error',
+        text: 'First name and last name are required.',
+      });
+      return;
+    }
+    setAdminProfileSaving(true);
+    try {
+      const res = await authApi.updateAdminProfile({
+        firstName: adminFirstName.trim(),
+        lastName: adminLastName.trim(),
+        phoneNumber: adminPhone.trim() ? adminPhone.trim() : null,
+      });
+      setAuthContext(res.data);
+      setAdminProfileNotice({
+        tone: 'success',
+        text: 'Administrator profile updated and audit logged.',
+      });
+    } catch (err) {
+      setAdminProfileNotice({
+        tone: 'error',
+        text:
+          err instanceof ApiRequestError
+            ? err.message
+            : 'Unable to update administrator profile.',
+      });
+    } finally {
+      setAdminProfileSaving(false);
+    }
+  };
+
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminPwdNotice(null);
+    if (!adminCurrPwd || !adminNewPwd || !adminConfirmPwd) {
+      setAdminPwdNotice({
+        tone: 'error',
+        text: 'Complete all three password fields.',
+      });
+      return;
+    }
+    if (adminNewPwd !== adminConfirmPwd) {
+      setAdminPwdNotice({
+        tone: 'error',
+        text: 'New password and confirmation do not match.',
+      });
+      return;
+    }
+    setAdminPwdSaving(true);
+    try {
+      await authApi.changeAdminPassword({
+        currentPassword: adminCurrPwd,
+        newPassword: adminNewPwd,
+        confirmPassword: adminConfirmPwd,
+      });
+      setAdminCurrPwd('');
+      setAdminNewPwd('');
+      setAdminConfirmPwd('');
+      setAdminPwdNotice({
+        tone: 'success',
+        text: 'Administrator password updated. Other active sessions were signed out.',
+      });
+    } catch (err) {
+      setAdminPwdNotice({
+        tone: 'error',
+        text:
+          err instanceof ApiRequestError
+            ? err.message
+            : 'Unable to change administrator password.',
+      });
+    } finally {
+      setAdminPwdSaving(false);
     }
   };
 
@@ -537,20 +697,149 @@ export function AdminDashboardView({
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                      Because HePaid&apos;s Product API does not expose a sandbox
-                      inbound transfer simulator, this non-production admin tool
-                      records a verified test salary credit through PaySplit&apos;s
-                      double-entry ledger using an isolated Test clearing
-                      account. Split allocation is not auto-triggered.
+                      Records a verified sandbox salary credit through
+                      PaySplit&apos;s double-entry ledger using an isolated test
+                      clearing account. When this customer has active split
+                      rules, PaySplit automatically partitions the deposit in
+                      priority order immediately upon confirmation.
                     </p>
                   </div>
                 </div>
               </div>
 
+              {/* Active Split Rules Preview (FR-32) */}
+              {(() => {
+                const activeRules = detailData.splitRules.filter(
+                  (r) => r.status === 'active',
+                );
+                return (
+                  <div className="rounded-xl border border-amber-200/80 dark:border-amber-800/60 bg-white/80 dark:bg-[#0F1A2B]/80 p-3.5 text-xs space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        Active Split Rules to Run ({activeRules.length})
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Policy: Skip unfundable rules &amp; continue
+                      </span>
+                    </div>
+                    {activeRules.length === 0 ? (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        No active split rules configured for this customer —
+                        full deposit will remain spendable until rules are
+                        activated.
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {activeRules.map((r) => (
+                          <span
+                            key={r.id}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] px-2.5 py-1 text-[11px]"
+                          >
+                            <span className="font-mono font-bold text-[#0F84D4] dark:text-[#55BCFB]">
+                              #{r.priority}
+                            </span>
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              {r.name}
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              → {r.destinationName}
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                              (
+                              {r.allocationMethod === 'percentage'
+                                ? `${(r.allocationValue / 100).toFixed(2)}%`
+                                : formatNgnFromMinor(r.allocationValue)}
+                              )
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {simNotice && (
-                <AlertBanner tone={simNotice.tone} title={simNotice.title}>
-                  {simNotice.message}
-                </AlertBanner>
+                <div className="space-y-3">
+                  <AlertBanner tone={simNotice.tone} title={simNotice.title}>
+                    {simNotice.message}
+                  </AlertBanner>
+                  {simNotice.autoExecution && (
+                    <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-white dark:bg-[#0F1A2B] p-4 text-xs space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-emerald-900 dark:text-emerald-200">
+                          Automatic Split Execution Breakdown
+                        </span>
+                        <span className="rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">
+                          {simNotice.autoExecution.triggerType}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                        <div className="rounded-lg bg-slate-50 dark:bg-[#0B1424] p-2.5">
+                          <span className="text-[10px] text-slate-500 block">
+                            Wallets Credited
+                          </span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">
+                            {formatNgnFromMinor(
+                              simNotice.autoExecution.summary
+                                .totalAllocatedToWalletsMinor,
+                            )}
+                          </span>
+                        </div>
+                        <div className="rounded-lg bg-slate-50 dark:bg-[#0B1424] p-2.5">
+                          <span className="text-[10px] text-slate-500 block">
+                            Beneficiary Reserves
+                          </span>
+                          <span className="font-mono font-bold text-amber-800 dark:text-amber-300">
+                            {formatNgnFromMinor(
+                              simNotice.autoExecution.summary
+                                .totalReservedForBeneficiariesMinor,
+                            )}
+                          </span>
+                        </div>
+                        <div className="rounded-lg bg-slate-50 dark:bg-[#0B1424] p-2.5">
+                          <span className="text-[10px] text-slate-500 block">
+                            Spendable Remainder
+                          </span>
+                          <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                            {formatNgnFromMinor(
+                              simNotice.autoExecution.spendableRemainderMinor,
+                            )}
+                          </span>
+                        </div>
+                        <div className="rounded-lg bg-slate-50 dark:bg-[#0B1424] p-2.5">
+                          <span className="text-[10px] text-slate-500 block">
+                            Rules Allocated / Skipped
+                          </span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">
+                            {simNotice.autoExecution.summary.allocatedRulesCount}{' '}
+                            / {simNotice.autoExecution.summary.skippedRulesCount}
+                          </span>
+                        </div>
+                      </div>
+                      {simNotice.autoExecution.evaluations.length > 0 && (
+                        <div className="divide-y divide-slate-100 dark:divide-[#1E304A] border-t border-slate-100 dark:border-[#1E304A] pt-2">
+                          {simNotice.autoExecution.evaluations.map((ev) => (
+                            <div
+                              key={ev.ruleId}
+                              className="flex items-center justify-between gap-2 py-1.5"
+                            >
+                              <span className="text-slate-700 dark:text-slate-300">
+                                #{ev.priority} · {ev.ruleName} →{' '}
+                                {ev.destinationName}
+                              </span>
+                              <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                                {ev.outcome === 'allocated'
+                                  ? formatNgnFromMinor(ev.allocatedAmountMinor)
+                                  : `Skipped (${ev.skipReason ?? 'N/A'})`}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
 
               <form
@@ -883,6 +1172,93 @@ export function AdminDashboardView({
                     </tbody>
                   </table>
                 </div>
+
+                {/* Recent Split Executions for this Customer (FR-32) */}
+                <div className="border-t border-slate-200 dark:border-[#22344D]">
+                  <div className="px-6 py-4 border-b border-slate-100 dark:border-[#1E304A]">
+                    <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                      Recent Split Executions (
+                      {detailData.allocationExecutions?.length ?? 0})
+                    </h3>
+                  </div>
+                  {(detailData.allocationExecutions?.length ?? 0) === 0 ? (
+                    <p className="py-8 px-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                      No split executions recorded for this customer yet.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] font-semibold text-slate-600 dark:text-slate-300">
+                            <th className="py-2.5 px-6">Inflow Reference</th>
+                            <th className="py-2.5 px-4">Status</th>
+                            <th className="py-2.5 px-4">Trigger</th>
+                            <th className="py-2.5 px-4 text-right">Inflow</th>
+                            <th className="py-2.5 px-4 text-right">
+                              Allocated
+                            </th>
+                            <th className="py-2.5 px-4 text-right">
+                              Remainder
+                            </th>
+                            <th className="py-2.5 px-6 text-right">Executed</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A]">
+                          {(detailData.allocationExecutions ?? []).map((ex) => (
+                            <tr
+                              key={ex.executionId}
+                              className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D]"
+                            >
+                              <td className="py-2.5 px-6 font-mono text-slate-700 dark:text-slate-200">
+                                {ex.salaryInflowRef}
+                              </td>
+                              <td className="py-2.5 px-4">
+                                <span
+                                  className={
+                                    ex.status === 'completed'
+                                      ? 'inline-flex rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300'
+                                      : ex.status === 'partially_completed'
+                                        ? 'inline-flex rounded-full bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300'
+                                        : ex.status === 'failed'
+                                          ? 'inline-flex rounded-full bg-red-50 dark:bg-red-950/60 px-2 py-0.5 text-[10px] font-semibold text-red-700 dark:text-red-300'
+                                          : 'inline-flex rounded-full bg-slate-100 dark:bg-[#152338] px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200'
+                                  }
+                                >
+                                  {ex.status === 'completed'
+                                    ? 'Completed'
+                                    : ex.status === 'partially_completed'
+                                      ? 'Partially Completed'
+                                      : ex.status === 'failed'
+                                        ? 'Failed'
+                                        : 'Processing'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4">
+                                <span className="inline-flex rounded-full bg-slate-100 dark:bg-[#152338] px-2 py-0.5 text-[10px] font-semibold capitalize text-slate-700 dark:text-slate-200">
+                                  {ex.triggerType}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                {formatNgnFromMinor(ex.inflowNetAmountMinor)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                                {formatNgnFromMinor(ex.totalAllocatedMinor)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                {formatNgnFromMinor(
+                                  ex.spendableRemainderMinor,
+                                )}
+                              </td>
+                              <td className="py-2.5 px-6 text-right font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {formatDateTime(ex.executedAt ?? ex.createdAt)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
               </Surface>
             )}
 
@@ -1198,7 +1574,44 @@ export function AdminDashboardView({
   }
 
   // =========================================================================
-  // Section 2: Batch 3C — External Beneficiary Payouts (HePaid Sandbox)
+  // Section 2A: Platform-Wide Transactions Explorer (FR-31)
+  // =========================================================================
+  if (activeSection === 'transactions') {
+    return (
+      <AdminTransactionsPanel
+        customers={customers}
+        onNavigateOverview={() => onSelectSection?.('overview')}
+        onInspectCustomer={(profileId) => void inspectCustomer(profileId)}
+      />
+    );
+  }
+
+  // =========================================================================
+  // Section 2B: Sandbox Test Runs & Activity History (FR-32)
+  // =========================================================================
+  if (activeSection === 'test-runs') {
+    return (
+      <AdminTestRunsPanel
+        onNavigateOverview={() => onSelectSection?.('overview')}
+        onInspectCustomer={(profileId) => void inspectCustomer(profileId)}
+      />
+    );
+  }
+
+  // =========================================================================
+  // Section 2C: Sandbox Funding Requests Review Queue
+  // =========================================================================
+  if (activeSection === 'funding-requests') {
+    return (
+      <AdminFundingRequestsPanel
+        onNavigateOverview={() => onSelectSection?.('overview')}
+        onInspectCustomer={(profileId) => void inspectCustomer(profileId)}
+      />
+    );
+  }
+
+  // =========================================================================
+  // Section 2D: Batch 3C — External Beneficiary Payouts (HePaid Sandbox)
   // =========================================================================
   if (activeSection === 'payouts') {
     return (
@@ -1293,54 +1706,204 @@ export function AdminDashboardView({
             </dl>
           </IceCard>
 
-          <Surface className="lg:col-span-7 p-6 space-y-4">
-            <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200 dark:border-[#22344D]">
-              <Building2
-                className="h-5 w-5 text-[#1897EB] dark:text-[#55BCFB]"
-                aria-hidden="true"
-              />
-              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Platform Controls &amp; Providers
+          <div className="lg:col-span-7 space-y-6">
+            {/* Editable Administrator Profile (FR-33) */}
+            <Surface className="p-6 space-y-4">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white pb-3 border-b border-slate-200 dark:border-[#22344D]">
+                Administrator Profile Details
               </h2>
-            </div>
-            <ul className="space-y-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              <li>
-                ·{' '}
-                <strong className="text-slate-900 dark:text-white">
-                  Identity &amp; KYC:
-                </strong>{' '}
-                Nigerian BVN/NIN verification with hosted active liveness
-                (Bytid) and government-photo face matching via a
-                provider-independent adapter layer. Raw BVN/NIN numbers and
-                biometric images are never persisted.
-              </li>
-              <li>
-                ·{' '}
-                <strong className="text-slate-900 dark:text-white">
-                  Salary Collection Accounts:
-                </strong>{' '}
-                HePaid dedicated NGN virtual accounts provisioned strictly after
-                full KYC approval.
-              </li>
-              <li>
-                ·{' '}
-                <strong className="text-slate-900 dark:text-white">
-                  Incoming Payment Confirmation:
-                </strong>{' '}
-                HMAC-SHA256 raw-body webhook signature verification with atomic
-                database deduplication before ledger credit posting.
-              </li>
-              <li>
-                ·{' '}
-                <strong className="text-slate-900 dark:text-white">
-                  External Beneficiary Payouts (Sandbox):
-                </strong>{' '}
-                Manual administrator-confirmed HePaid sandbox transfers with
-                bank account name resolution, idempotent operation references,
-                reconciliation, and balanced double-entry ledger settlement.
-              </li>
-            </ul>
-          </Surface>
+              <form
+                onSubmit={(e) => void handleSaveAdminProfile(e)}
+                className="space-y-4"
+              >
+                {adminProfileNotice && (
+                  <AlertBanner tone={adminProfileNotice.tone}>
+                    {adminProfileNotice.text}
+                  </AlertBanner>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <Label htmlFor="admin-prof-first">First Name</Label>
+                    <Input
+                      id="admin-prof-first"
+                      value={adminFirstName}
+                      onChange={(e) => setAdminFirstName(e.target.value)}
+                      className="mt-1.5"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="admin-prof-last">Last Name</Label>
+                    <Input
+                      id="admin-prof-last"
+                      value={adminLastName}
+                      onChange={(e) => setAdminLastName(e.target.value)}
+                      className="mt-1.5"
+                      required
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <Label htmlFor="admin-prof-email">Email Address</Label>
+                    <Input
+                      id="admin-prof-email"
+                      value={authContext?.profile.email ?? ''}
+                      disabled
+                      className="mt-1.5"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="admin-prof-phone">
+                      Phone Number (Optional)
+                    </Label>
+                    <Input
+                      id="admin-prof-phone"
+                      type="tel"
+                      value={adminPhone}
+                      onChange={(e) => setAdminPhone(e.target.value)}
+                      placeholder="+2348012345678"
+                      className="mt-1.5 font-mono"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-[#1E304A]">
+                  <Button
+                    type="submit"
+                    size="sm"
+                    isLoading={adminProfileSaving}
+                    loadingLabel="Saving Profile..."
+                  >
+                    Save Profile Changes
+                  </Button>
+                </div>
+              </form>
+            </Surface>
+
+            {/* Change Administrator Password (FR-33) */}
+            <Surface className="p-6 space-y-4">
+              <div className="flex items-center gap-2 pb-3 border-b border-slate-200 dark:border-[#22344D]">
+                <KeyRound
+                  className="h-4 w-4 text-[#1897EB] dark:text-[#55BCFB]"
+                  aria-hidden="true"
+                />
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Change Administrator Password
+                </h2>
+              </div>
+              <form
+                onSubmit={(e) => void handleChangeAdminPassword(e)}
+                className="space-y-4"
+              >
+                {adminPwdNotice && (
+                  <AlertBanner tone={adminPwdNotice.tone}>
+                    {adminPwdNotice.text}
+                  </AlertBanner>
+                )}
+                <div>
+                  <Label htmlFor="admin-curr-pwd">Current Password</Label>
+                  <Input
+                    id="admin-curr-pwd"
+                    type="password"
+                    autoComplete="current-password"
+                    value={adminCurrPwd}
+                    onChange={(e) => setAdminCurrPwd(e.target.value)}
+                    className="mt-1.5"
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <Label htmlFor="admin-new-pwd">New Password</Label>
+                    <Input
+                      id="admin-new-pwd"
+                      type="password"
+                      autoComplete="new-password"
+                      value={adminNewPwd}
+                      onChange={(e) => setAdminNewPwd(e.target.value)}
+                      placeholder="10+ chars with symbols"
+                      className="mt-1.5"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="admin-confirm-pwd">
+                      Confirm New Password
+                    </Label>
+                    <Input
+                      id="admin-confirm-pwd"
+                      type="password"
+                      autoComplete="new-password"
+                      value={adminConfirmPwd}
+                      onChange={(e) => setAdminConfirmPwd(e.target.value)}
+                      className="mt-1.5"
+                      required
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-[#1E304A]">
+                  <Button
+                    type="submit"
+                    size="sm"
+                    isLoading={adminPwdSaving}
+                    loadingLabel="Updating Password..."
+                  >
+                    Update Password
+                  </Button>
+                </div>
+              </form>
+            </Surface>
+
+            <Surface className="p-6 space-y-4">
+              <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200 dark:border-[#22344D]">
+                <Building2
+                  className="h-5 w-5 text-[#1897EB] dark:text-[#55BCFB]"
+                  aria-hidden="true"
+                />
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Platform Controls &amp; Providers
+                </h2>
+              </div>
+              <ul className="space-y-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                <li>
+                  ·{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    Identity &amp; KYC:
+                  </strong>{' '}
+                  Nigerian BVN/NIN verification with hosted active liveness
+                  (Bytid) and government-photo face matching via a
+                  provider-independent adapter layer. Raw BVN/NIN numbers and
+                  biometric images are never persisted.
+                </li>
+                <li>
+                  ·{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    Salary Collection Accounts:
+                  </strong>{' '}
+                  HePaid dedicated NGN virtual accounts provisioned strictly
+                  after full KYC approval.
+                </li>
+                <li>
+                  ·{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    Incoming Payment Confirmation &amp; Auto-Splits:
+                  </strong>{' '}
+                  HMAC-SHA256 raw-body webhook signature verification with
+                  atomic database deduplication before ledger credit posting and
+                  automatic priority-ordered split execution.
+                </li>
+                <li>
+                  ·{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    External Beneficiary Payouts (Sandbox):
+                  </strong>{' '}
+                  Manual administrator-confirmed HePaid sandbox transfers with
+                  bank account name resolution, idempotent operation references,
+                  reconciliation, and balanced double-entry ledger settlement.
+                </li>
+              </ul>
+            </Surface>
+          </div>
         </div>
       </div>
     );
@@ -1391,8 +1954,34 @@ export function AdminDashboardView({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void loadDirectory()}
-              isLoading={loading}
+              onClick={() => onSelectSection?.('funding-requests')}
+            >
+              <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Funding Requests</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onSelectSection?.('transactions')}
+            >
+              <span>Transactions</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onSelectSection?.('test-runs')}
+            >
+              <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Test Runs</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                void loadDirectory();
+                void loadOverviewMetrics(metricsPeriod);
+              }}
+              isLoading={loading || metricsLoading}
               loadingLabel="Refreshing..."
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1401,9 +1990,9 @@ export function AdminDashboardView({
           </div>
         </div>
 
-        {error && (
+        {(error || metricsError) && (
           <AlertBanner tone="error" title="Could not load overview">
-            {error}
+            {error ?? metricsError}
           </AlertBanner>
         )}
 
@@ -1413,35 +2002,86 @@ export function AdminDashboardView({
           </AlertBanner>
         )}
 
-        {/* 4 Figma IceCard Overview KPIs (P56) */}
+        {/* FR-29: Explicit UTC Reporting Period Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E5ECF3] dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] px-4 py-3">
+          <div className="text-xs text-slate-600 dark:text-slate-300">
+            <span className="font-semibold text-slate-900 dark:text-white">
+              Metrics Reporting Window (UTC):
+            </span>{' '}
+            {overviewMetrics
+              ? overviewMetrics.dateFrom
+                ? `${formatShortDate(overviewMetrics.dateFrom)} → ${formatShortDate(overviewMetrics.dateTo)}`
+                : `All recorded history through ${formatShortDate(overviewMetrics.dateTo)}`
+              : 'Loading window...'}
+          </div>
+          <div
+            className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1"
+            role="tablist"
+            aria-label="Admin overview reporting period"
+          >
+            {(
+              [
+                { id: '7d', label: '7D' },
+                { id: '30d', label: '30D' },
+                { id: '90d', label: '90D' },
+                { id: 'all', label: 'All Time' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="tab"
+                aria-selected={metricsPeriod === opt.id}
+                onClick={() => setMetricsPeriod(opt.id)}
+                className={`rounded-lg px-3 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                  metricsPeriod === opt.id
+                    ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* FR-29 Primary KPIs: Customers, KYC, Provider vs Sandbox Inflows */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {[
             {
-              label: 'Total Users',
-              value: String(summary.totalCustomers),
-              sub: `${summary.verifiedEmails} emails verified`,
+              label: 'Total Customer Accounts',
+              value: String(
+                overviewMetrics?.users.totalCustomers ?? summary.totalCustomers,
+              ),
+              sub: `${overviewMetrics?.users.activeAccounts ?? 0} active · ${overviewMetrics?.users.closedAccounts ?? 0} closed · ${overviewMetrics?.users.verifiedEmails ?? summary.verifiedEmails} verified`,
             },
             {
-              label: 'Verified Users (KYC Approved)',
-              value: String(summary.kycApproved),
-              sub: `${summary.activeSalaryAccounts} active salary accounts`,
+              label: 'KYC Approved & Accounts',
+              value: String(
+                overviewMetrics?.users.kycApproved ?? summary.kycApproved,
+              ),
+              sub: `${overviewMetrics?.users.activeSalaryAccounts ?? summary.activeSalaryAccounts} active salary accts · ${overviewMetrics?.users.kycPendingOrInReview ?? summary.kycPending} pending`,
             },
             {
-              label: 'Pending Verification',
-              value: String(summary.kycPending),
-              sub: `${summary.profileBasicsCompleted} profile basics done`,
+              label: 'Confirmed Provider Inflows',
+              value: formatNgnFromMinor(
+                overviewMetrics?.inflows.confirmedProviderMinor ?? 0,
+              ),
+              sub: `${overviewMetrics?.inflows.confirmedProviderCount ?? 0} HePaid inflows · ${overviewMetrics?.inflows.pendingCount ?? 0} pending · ${overviewMetrics?.inflows.failedOrReversedCount ?? 0} failed`,
             },
             {
-              label: 'Total Confirmed Inflows',
-              value: formatNgnFromMinor(summary.totalConfirmedInflowsMinor),
-              sub: 'Webhook-confirmed HePaid credits',
+              label: 'Simulated Sandbox Inflows',
+              value: formatNgnFromMinor(
+                overviewMetrics?.inflows.simulatedSandboxMinor ?? 0,
+              ),
+              sub: `${overviewMetrics?.inflows.simulatedSandboxCount ?? 0} admin test credits (clearly separated)`,
             },
           ].map((kpi) => (
             <IceCard key={kpi.label}>
               <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                 {kpi.label}
               </p>
-              {loading ? (
+              {loading || metricsLoading ? (
                 <Skeleton className="mt-2 h-8 w-24" />
               ) : (
                 <>
@@ -1455,6 +2095,105 @@ export function AdminDashboardView({
               )}
             </IceCard>
           ))}
+        </div>
+
+        {/* FR-29 Operational Breakdown Row: Wallets & Rules, Split Executions, Payouts, Funding & Withdrawals */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <Surface className="p-4 space-y-1">
+            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Wallets &amp; Split Rules
+            </p>
+            {metricsLoading ? (
+              <Skeleton className="h-6 w-24" />
+            ) : (
+              <>
+                <p className="font-mono text-lg font-bold text-slate-900 dark:text-white">
+                  {overviewMetrics?.destinationsAndRules.activeWallets ?? 0}{' '}
+                  wallets ·{' '}
+                  {overviewMetrics?.destinationsAndRules.activeSplitRules ?? 0}{' '}
+                  active rules
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {overviewMetrics?.destinationsAndRules.draftSplitRules ?? 0}{' '}
+                  draft ·{' '}
+                  {overviewMetrics?.destinationsAndRules.pausedSplitRules ?? 0}{' '}
+                  paused ·{' '}
+                  {overviewMetrics?.destinationsAndRules.totalBeneficiaries ?? 0}{' '}
+                  beneficiaries
+                </p>
+              </>
+            )}
+          </Surface>
+
+          <Surface className="p-4 space-y-1">
+            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Split Executions (Period)
+            </p>
+            {metricsLoading ? (
+              <Skeleton className="h-6 w-24" />
+            ) : (
+              <>
+                <p className="font-mono text-lg font-bold text-slate-900 dark:text-white">
+                  {formatNgnFromMinor(
+                    overviewMetrics?.executions.totalAllocatedMinor ?? 0,
+                  )}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {overviewMetrics?.executions.completedCount ?? 0} completed ·{' '}
+                  {overviewMetrics?.executions.partiallyCompletedCount ?? 0}{' '}
+                  partial · {overviewMetrics?.executions.failedCount ?? 0}{' '}
+                  failed
+                </p>
+              </>
+            )}
+          </Surface>
+
+          <Surface className="p-4 space-y-1">
+            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Beneficiary Payouts (Period)
+            </p>
+            {metricsLoading ? (
+              <Skeleton className="h-6 w-24" />
+            ) : (
+              <>
+                <p className="font-mono text-lg font-bold text-emerald-700 dark:text-emerald-300">
+                  {formatNgnFromMinor(
+                    overviewMetrics?.payouts.succeededMinor ?? 0,
+                  )}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {overviewMetrics?.payouts.succeededCount ?? 0} settled ·{' '}
+                  {overviewMetrics?.payouts.inFlightCount ?? 0} in-flight ·{' '}
+                  {overviewMetrics?.payouts.failedOrRejectedCount ?? 0}{' '}
+                  failed/rejected
+                </p>
+              </>
+            )}
+          </Surface>
+
+          <Surface className="p-4 space-y-1">
+            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Funding Requests &amp; Withdrawals
+            </p>
+            {metricsLoading ? (
+              <Skeleton className="h-6 w-24" />
+            ) : (
+              <>
+                <p className="font-mono text-lg font-bold text-slate-900 dark:text-white">
+                  {overviewMetrics?.fundingRequests.pendingCount ?? 0} pending
+                  req
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {overviewMetrics?.walletWithdrawals.count ?? 0} wallet
+                  withdrawals (
+                  {formatNgnFromMinor(
+                    overviewMetrics?.walletWithdrawals.totalMinor ?? 0,
+                  )}
+                  )
+                </p>
+              </>
+            )}
+          </Surface>
         </div>
 
         {/* Two searchable tables: Recent Users + Recent Confirmed Inflows (Figma P56) */}

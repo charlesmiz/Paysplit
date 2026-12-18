@@ -1,20 +1,24 @@
 import * as React from 'react';
-import { ChevronRight, Download, Eye, Search } from 'lucide-react';
+import { ChevronRight, Download, Eye, FileText, Search } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext.tsx';
 import { ApiRequestError, financeApi } from '../../lib/api-client.ts';
 import type {
   DestinationType,
   LedgerTransactionDTO,
+  TransactionStatus,
 } from '../../shared/types/domain.ts';
 import {
   formatNgnFromMinor,
   formatShortDate,
 } from '../../shared/utilities/format.ts';
+import { downloadTransactionStatementPdf } from '../../shared/utilities/pdf-export.ts';
 import { TransactionDetailModal } from './TransactionDetailModal.tsx';
 import {
   AlertBanner,
   Button,
   Input,
   PaginationBar,
+  Select,
   Skeleton,
   Surface,
 } from '../ui/primitives.tsx';
@@ -29,12 +33,18 @@ export function TransactionsView({
 }: {
   onNavigate?: (path: string) => void;
 }) {
+  const { authContext } = useAuth();
   const [transactions, setTransactions] = React.useState<
     LedgerTransactionDTO[]
   >([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [tab, setTab] = React.useState<'all' | DestinationType>('all');
+  const [statusFilter, setStatusFilter] = React.useState<
+    'all' | TransactionStatus
+  >('all');
+  const [dateFrom, setDateFrom] = React.useState('');
+  const [dateTo, setDateTo] = React.useState('');
   const [search, setSearch] = React.useState('');
   const [selectedTx, setSelectedTx] =
     React.useState<LedgerTransactionDTO | null>(null);
@@ -48,6 +58,9 @@ export function TransactionsView({
     try {
       const res = await financeApi.listTransactions({
         destinationType: tab === 'all' ? undefined : tab,
+        status: statusFilter === 'all' ? undefined : statusFilter,
+        dateFrom: dateFrom || undefined,
+        dateTo: dateTo || undefined,
         search: search.trim() || undefined,
       });
       setTransactions(res.data);
@@ -62,7 +75,7 @@ export function TransactionsView({
     } finally {
       setLoading(false);
     }
-  }, [tab, search]);
+  }, [tab, statusFilter, dateFrom, dateTo, search]);
 
   React.useEffect(() => {
     const timer = setTimeout(() => {
@@ -117,6 +130,10 @@ export function TransactionsView({
           'Direction',
           'Amount (NGN)',
         ];
+        const escapeCell = (raw: string) => {
+          const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+          return `"${safe.replace(/"/g, '""')}"`;
+        };
         const rows = chosen.map((t) => [
           t.reference,
           t.destinationLabel,
@@ -128,9 +145,7 @@ export function TransactionsView({
           (t.amountMinor / 100).toFixed(2),
         ]);
         const csv = [header, ...rows]
-          .map((r) =>
-            r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','),
-          )
+          .map((r) => r.map((cell) => escapeCell(String(cell))).join(','))
           .join('\n');
         const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
         const url = URL.createObjectURL(blob);
@@ -142,7 +157,13 @@ export function TransactionsView({
         return;
       }
 
-      const csv = await financeApi.exportTransactionsCsv();
+      const csv = await financeApi.exportTransactionsCsv({
+        destinationType: tab === 'all' ? undefined : tab,
+        status: statusFilter === 'all' ? undefined : statusFilter,
+        dateFrom: dateFrom || undefined,
+        dateTo: dateTo || undefined,
+        search: search.trim() || undefined,
+      });
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -187,20 +208,51 @@ export function TransactionsView({
           </p>
         </div>
 
-        <Button
-          variant="outline"
-          size="sm"
-          isLoading={exporting}
-          loadingLabel="Exporting..."
-          onClick={() => void handleExportCsv()}
-        >
-          <Download className="h-4 w-4" aria-hidden="true" />
-          <span>
-            {selectedIds.size > 0
-              ? `Export Selected (${selectedIds.size})`
-              : 'Export Statement CSV'}
-          </span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loading}
+            onClick={() => {
+              const targetRows =
+                selectedIds.size > 0
+                  ? transactions.filter((t) => selectedIds.has(t.id))
+                  : transactions;
+              const ownerName = authContext
+                ? `${authContext.profile.firstName} ${authContext.profile.lastName}`.trim()
+                : undefined;
+              downloadTransactionStatementPdf(targetRows, {
+                ownerName,
+                destinationType: tab,
+                status: statusFilter,
+                dateFrom: dateFrom || undefined,
+                dateTo: dateTo || undefined,
+                search: search.trim() || undefined,
+              });
+            }}
+          >
+            <FileText className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {selectedIds.size > 0
+                ? `Export Selected PDF (${selectedIds.size})`
+                : 'Export PDF'}
+            </span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            isLoading={exporting}
+            loadingLabel="Exporting..."
+            onClick={() => void handleExportCsv()}
+          >
+            <Download className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {selectedIds.size > 0
+                ? `Export Selected CSV (${selectedIds.size})`
+                : 'Export CSV'}
+            </span>
+          </Button>
+        </div>
       </div>
 
       {error && (
@@ -210,49 +262,119 @@ export function TransactionsView({
       )}
 
       <Surface className="overflow-hidden">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 dark:border-[#22344D] p-4 sm:px-6">
-          <div className="relative flex-1 max-w-sm">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 dark:text-slate-500"
-              aria-hidden="true"
-            />
-            <Input
-              aria-label="Search transactions"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by reference, destination, or narration..."
-              className="h-9 pl-9 text-xs"
-            />
+        <div className="flex flex-col gap-3 border-b border-slate-200 dark:border-[#22344D] p-4 sm:px-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-sm">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 dark:text-slate-500"
+                aria-hidden="true"
+              />
+              <Input
+                aria-label="Search transactions"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search by reference, destination, or narration..."
+                className="h-9 pl-9 text-xs"
+              />
+            </div>
+
+            <div
+              className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1"
+              role="tablist"
+              aria-label="Filter transaction destination"
+            >
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'salary_account', label: 'Inflows' },
+                  { id: 'wallet', label: 'Wallet' },
+                  { id: 'beneficiary', label: 'Beneficiary' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === item.id}
+                  onClick={() => setTab(item.id)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    tab === item.id
+                      ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div
-            className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-[#152338] p-1"
-            role="tablist"
-            aria-label="Filter transaction destination"
-          >
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'salary_account', label: 'Inflows' },
-                { id: 'wallet', label: 'Wallet' },
-                { id: 'beneficiary', label: 'Beneficiary' },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.id}
-                onClick={() => setTab(item.id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  tab === item.id
-                    ? 'bg-white dark:bg-[#223654] text-slate-900 dark:text-white shadow-2xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <div className="flex items-center gap-1.5">
+              <label
+                htmlFor="tx-status-filter"
+                className="text-slate-500 dark:text-slate-400 font-medium"
               >
-                {item.label}
+                Status:
+              </label>
+              <Select
+                id="tx-status-filter"
+                value={statusFilter}
+                onChange={(e) =>
+                  setStatusFilter(e.target.value as 'all' | TransactionStatus)
+                }
+                className="h-8 w-32 text-xs py-1"
+              >
+                <option value="all">All Statuses</option>
+                <option value="confirmed">Confirmed</option>
+                <option value="pending">Pending</option>
+                <option value="failed">Failed</option>
+              </Select>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <label
+                htmlFor="tx-date-from"
+                className="text-slate-500 dark:text-slate-400 font-medium"
+              >
+                From:
+              </label>
+              <Input
+                id="tx-date-from"
+                type="date"
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                className="h-8 w-36 text-xs py-1"
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <label
+                htmlFor="tx-date-to"
+                className="text-slate-500 dark:text-slate-400 font-medium"
+              >
+                To:
+              </label>
+              <Input
+                id="tx-date-to"
+                type="date"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                className="h-8 w-36 text-xs py-1"
+              />
+            </div>
+            {(statusFilter !== 'all' || dateFrom || dateTo || search) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('all');
+                  setDateFrom('');
+                  setDateTo('');
+                  setSearch('');
+                }}
+                className="text-xs font-semibold text-[#1897EB] hover:text-[#0F84D4] dark:text-[#55BCFB] cursor-pointer ml-1"
+              >
+                Clear filters
               </button>
-            ))}
+            )}
           </div>
         </div>
 

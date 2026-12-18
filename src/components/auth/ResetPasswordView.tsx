@@ -16,11 +16,22 @@ import {
 
 export function ResetPasswordView({
   token,
+  portalMode = 'customer',
   onNavigate,
 }: {
   token: string | null;
+  portalMode?: 'customer' | 'admin';
   onNavigate: (path: string) => void;
 }) {
+  const [resolvedPortal, setResolvedPortal] = React.useState<
+    'customer' | 'admin'
+  >(portalMode);
+  const isAdminPortal = resolvedPortal === 'admin';
+  const loginPath = isAdminPortal ? '/admin/login' : '/login';
+  const forgotPath = isAdminPortal
+    ? '/admin/forgot-password'
+    : '/forgot-password';
+
   const [password, setPassword] = React.useState('');
   const [confirmPassword, setConfirmPassword] = React.useState('');
   const [showPassword, setShowPassword] = React.useState(false);
@@ -57,7 +68,13 @@ export function ResetPasswordView({
 
     setSubmitting(true);
     try {
-      await authApi.resetPassword(parsed.data);
+      const response = await authApi.resetPassword(parsed.data);
+      if (
+        response.portalScope === 'admin' ||
+        response.portalScope === 'customer'
+      ) {
+        setResolvedPortal(response.portalScope);
+      }
       setCompleted(true);
     } catch (err) {
       if (err instanceof ApiRequestError) {
@@ -81,8 +98,15 @@ export function ResetPasswordView({
 
   return (
     <AuthShell
-      title="Set New Password"
-      subtitle="Choose a strong password for your PaySplit account. All existing sessions will be signed out."
+      portalMode={resolvedPortal}
+      title={
+        isAdminPortal ? 'Set New Administrator Password' : 'Set New Password'
+      }
+      subtitle={
+        isAdminPortal
+          ? 'Choose a strong password for your PaySplit Administrator account. Only existing administrator sessions will be signed out.'
+          : 'Choose a strong password for your PaySplit customer account. All existing customer sessions will be signed out.'
+      }
       onNavigate={onNavigate}
     >
       {tokenInvalidError ? (
@@ -101,10 +125,7 @@ export function ResetPasswordView({
               </p>
             </div>
           </div>
-          <Button
-            className="w-full"
-            onClick={() => onNavigate('/forgot-password')}
-          >
+          <Button className="w-full" onClick={() => onNavigate(forgotPath)}>
             Request a New Reset Link
           </Button>
         </div>
@@ -120,13 +141,16 @@ export function ResetPasswordView({
                 Password updated
               </h3>
               <p className="mt-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Your password has been reset and previous sessions have been
-                revoked. Sign in with your new password.
+                {isAdminPortal
+                  ? 'Your administrator password has been reset and previous administrator sessions have been revoked. Sign in to the Administrator Console with your new password.'
+                  : 'Your password has been reset and previous sessions have been revoked. Sign in with your new password.'}
               </p>
             </div>
           </div>
-          <Button className="w-full" onClick={() => onNavigate('/login')}>
-            Continue to Sign In
+          <Button className="w-full" onClick={() => onNavigate(loginPath)}>
+            {isAdminPortal
+              ? 'Continue to Admin Sign In'
+              : 'Continue to Sign In'}
           </Button>
         </div>
       ) : (

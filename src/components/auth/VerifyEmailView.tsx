@@ -16,6 +16,7 @@ export function VerifyEmailView({
   const {
     authContext,
     setAuthContext,
+    refreshSession,
     previewVerificationPath,
     setPreviewVerificationPath,
     logout,
@@ -30,6 +31,9 @@ export function VerifyEmailView({
   const [verifiedFirstName, setVerifiedFirstName] = React.useState<string>(
     authContext?.profile.firstName ?? '',
   );
+  const [verifiedEmail, setVerifiedEmail] = React.useState<string | null>(null);
+  const [sessionMatchesVerified, setSessionMatchesVerified] =
+    React.useState(false);
 
   const [resendEmail, setResendEmail] = React.useState(
     authContext?.profile.email ?? '',
@@ -61,10 +65,19 @@ export function VerifyEmailView({
 
     authApi
       .verifyEmail(token)
-      .then((res) => {
+      .then(async (res) => {
         if (cancelled) return;
-        setAuthContext(res.data);
+        const activeSession = await refreshSession();
+        if (cancelled) return;
+        const matchesActiveSession = Boolean(
+          activeSession && activeSession.profile.id === res.data.profile.id,
+        );
+        if (matchesActiveSession) {
+          setAuthContext(res.data);
+        }
+        setSessionMatchesVerified(matchesActiveSession);
         setVerifiedFirstName(res.data.profile.firstName ?? '');
+        setVerifiedEmail(res.data.profile.email ?? null);
         setPreviewVerificationPath(null);
         setCallbackState('verified');
         setCallbackMessage(
@@ -93,7 +106,7 @@ export function VerifyEmailView({
     return () => {
       cancelled = true;
     };
-  }, [token, setAuthContext, setPreviewVerificationPath]);
+  }, [token, refreshSession, setAuthContext, setPreviewVerificationPath]);
 
   const handleResend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,14 +139,50 @@ export function VerifyEmailView({
   // Callback Mode (user followed ?token=... link)
   if (token) {
     if (callbackState === 'verified') {
+      if (sessionMatchesVerified) {
+        return (
+          <div className="min-h-screen bg-[#030914]">
+            <WelcomeModal
+              firstName={verifiedFirstName}
+              onContinueToKyc={() => onNavigate('/onboarding')}
+              onGoToDashboard={() => onNavigate('/dashboard')}
+            />
+          </div>
+        );
+      }
+
       return (
-        <div className="min-h-screen bg-[#030914]">
-          <WelcomeModal
-            firstName={verifiedFirstName}
-            onContinueToKyc={() => onNavigate('/onboarding')}
-            onGoToDashboard={() => onNavigate('/dashboard')}
-          />
-        </div>
+        <AuthShell
+          title="Email Verified"
+          subtitle="Your email address has been confirmed. Sign in with your verified customer account to continue."
+          onNavigate={onNavigate}
+        >
+          <div className="space-y-4">
+            <AlertBanner tone="success" title="Verification complete">
+              {callbackMessage ?? 'Your email address has been verified.'}
+              {verifiedEmail ? ` (${verifiedEmail})` : ''}
+            </AlertBanner>
+            {authContext && (
+              <AlertBanner tone="info" title="Another account is currently signed in">
+                This browser is currently signed in as{' '}
+                <span className="font-semibold">{authContext.profile.email}</span>.
+                Continuing below will sign out the current session so you can sign
+                in as the verified customer account.
+              </AlertBanner>
+            )}
+            <Button
+              className="w-full"
+              onClick={async () => {
+                if (authContext) {
+                  await logout();
+                }
+                onNavigate('/login');
+              }}
+            >
+              Sign In to Customer Account
+            </Button>
+          </div>
+        </AuthShell>
       );
     }
 

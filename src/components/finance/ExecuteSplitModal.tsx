@@ -128,7 +128,11 @@ export function ExecuteSplitModal({
     }
 
     if (inflow) {
-      if (inflow.executionStatus === 'completed' && inflow.executionId) {
+      if (
+        (inflow.executionStatus === 'completed' ||
+          inflow.executionStatus === 'partially_completed') &&
+        inflow.executionId
+      ) {
         setInspectLoading(true);
         financeApi
           .getAllocationExecutionDetail(inflow.executionId)
@@ -259,17 +263,64 @@ export function ExecuteSplitModal({
         {/* COMMITTED RESULT VIEW (only shown after backend confirms commit) */}
         {!inspectLoading && committedResult && (
           <div className="mt-5 space-y-5">
-            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/50 p-4">
+            <div
+              className={
+                committedResult.status === 'partially_completed'
+                  ? 'rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/45 p-4'
+                  : committedResult.status === 'failed'
+                    ? 'rounded-xl border border-red-200 dark:border-red-800/70 bg-red-50/70 dark:bg-red-950/45 p-4'
+                    : 'rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/50 p-4'
+              }
+            >
               <div className="flex items-start gap-3">
-                <CheckCircle2
-                  className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400"
-                  aria-hidden="true"
-                />
+                {committedResult.status === 'partially_completed' ? (
+                  <AlertTriangle
+                    className="mt-0.5 h-5 w-5 shrink-0 text-amber-700 dark:text-amber-300"
+                    aria-hidden="true"
+                  />
+                ) : committedResult.status === 'failed' ? (
+                  <ShieldAlert
+                    className="mt-0.5 h-5 w-5 shrink-0 text-red-700 dark:text-red-400"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <CheckCircle2
+                    className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400"
+                    aria-hidden="true"
+                  />
+                )}
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-bold text-emerald-950 dark:text-emerald-200">
-                    Internal Allocation Committed to Double-Entry Ledger
-                  </p>
-                  <p className="mt-1 text-xs text-emerald-900 dark:text-emerald-300">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p
+                      className={
+                        committedResult.status === 'partially_completed'
+                          ? 'text-sm font-bold text-amber-950 dark:text-amber-200'
+                          : committedResult.status === 'failed'
+                            ? 'text-sm font-bold text-red-950 dark:text-red-200'
+                            : 'text-sm font-bold text-emerald-950 dark:text-emerald-200'
+                      }
+                    >
+                      {committedResult.status === 'partially_completed'
+                        ? 'Split Partially Completed — Some Rules Were Skipped'
+                        : committedResult.status === 'failed'
+                          ? 'Allocation Failed — No Applicable Rules Were Funded'
+                          : 'Internal Allocation Completed in Double-Entry Ledger'}
+                    </p>
+                    <span className="inline-flex rounded-full bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-800 dark:text-slate-200">
+                      {committedResult.triggerType === 'automatic'
+                        ? 'Automatic on Salary Arrival'
+                        : 'Manual Execution'}
+                    </span>
+                  </div>
+                  <p
+                    className={
+                      committedResult.status === 'partially_completed'
+                        ? 'mt-1 text-xs text-amber-900 dark:text-amber-200/90'
+                        : committedResult.status === 'failed'
+                          ? 'mt-1 text-xs text-red-900 dark:text-red-200/90'
+                          : 'mt-1 text-xs text-emerald-900 dark:text-emerald-300'
+                    }
+                  >
                     Confirmed inflow{' '}
                     <span className="font-mono font-semibold">
                       {committedResult.salaryInflowRef}
@@ -280,6 +331,11 @@ export function ExecuteSplitModal({
                       ? formatDateTime(committedResult.executedAt)
                       : 'just now'}
                     .
+                    {committedResult.status === 'partially_completed'
+                      ? ' Funded rules were committed cleanly while skipped rules are detailed below.'
+                      : committedResult.status === 'failed'
+                        ? ' No funds were debited from your salary account; adjust your rules and retry.'
+                        : ''}
                   </p>
                 </div>
               </div>
@@ -591,11 +647,12 @@ export function ExecuteSplitModal({
                     />
                     <div>
                       <p className="font-semibold">
-                        Shortfall detected — Full-rule atomicity will stop
-                        lower-priority rules
+                        Shortfall detected — Unfundable rules will be skipped
+                        without partial fulfillment
                       </p>
                       <p className="mt-0.5">
-                        Remaining unallocated balance of{' '}
+                        PaySplit skips any rule exceeding remaining funds and
+                        continues evaluating subsequent lower-priority rules.{' '}
                         <span className="font-mono font-semibold">
                           {formatNgnFromMinor(
                             preview.summary.unallocatedRemainderMinor,

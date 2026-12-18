@@ -38,6 +38,12 @@ export const createWalletSchema = z.object({
     .trim()
     .min(2, 'Select or enter a wallet category.')
     .max(40, 'Category is too long.'),
+  description: z
+    .string()
+    .trim()
+    .max(200, 'Wallet description must be 200 characters or fewer.')
+    .nullable()
+    .optional(),
   targetAmountNgn: z
     .number()
     .finite()
@@ -64,6 +70,12 @@ export const updateWalletSchema = z.object({
     .trim()
     .min(2, 'Category must be at least 2 characters.')
     .max(40, 'Category is too long.')
+    .optional(),
+  description: z
+    .string()
+    .trim()
+    .max(200, 'Wallet description must be 200 characters or fewer.')
+    .nullable()
     .optional(),
   targetAmountNgn: z
     .number()
@@ -130,7 +142,12 @@ export const createSplitRuleSchema = z
       .trim()
       .min(2, 'Rule name must be at least 2 characters.')
       .max(80, 'Rule name must be 80 characters or fewer.'),
-    priority: z.number().int().min(1).max(100).default(1),
+    priority: z
+      .number()
+      .int('Priority must be a whole number between 1 and 10.')
+      .min(1, 'Priority must be between 1 and 10.')
+      .max(10, 'Priority must be between 1 and 10.')
+      .default(1),
     destinationType: z.enum(['wallet', 'beneficiary']),
     walletId: z.string().uuid('Select a valid wallet.').nullable().optional(),
     beneficiaryId: z
@@ -144,6 +161,8 @@ export const createSplitRuleSchema = z
       .number()
       .finite()
       .positive('Allocation value must be greater than zero.'),
+    status: z.enum(['draft', 'active']).optional(),
+    confirmActivation: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     if (data.destinationType === 'wallet' && !data.walletId) {
@@ -185,7 +204,12 @@ export const createSplitRuleSchema = z
 export const updateSplitRuleSchema = z
   .object({
     name: z.string().trim().min(2).max(80).optional(),
-    priority: z.number().int().min(1).max(100).optional(),
+    priority: z
+      .number()
+      .int('Priority must be a whole number between 1 and 10.')
+      .min(1, 'Priority must be between 1 and 10.')
+      .max(10, 'Priority must be between 1 and 10.')
+      .optional(),
     destinationType: z.enum(['wallet', 'beneficiary']).optional(),
     walletId: z.string().uuid('Select a valid wallet.').nullable().optional(),
     beneficiaryId: z
@@ -195,7 +219,8 @@ export const updateSplitRuleSchema = z
       .optional(),
     allocationMethod: z.enum(['fixed', 'percentage']).optional(),
     allocationAmountOrPercent: z.number().finite().positive().optional(),
-    status: z.enum(['active', 'paused']).optional(),
+    status: z.enum(['draft', 'active', 'paused']).optional(),
+    confirmActivation: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     if (data.destinationType === 'wallet' && data.walletId === null) {
@@ -235,6 +260,17 @@ export const updateSplitRuleSchema = z
       });
     }
   });
+
+export const activateSplitRuleSchema = z
+  .object({
+    confirmActivation: z
+      .boolean()
+      .refine((v) => v === true, {
+        message:
+          'You must review and explicitly confirm activation before enabling this split rule.',
+      }),
+  })
+  .strict();
 
 export const allocationPreviewSchema = z
   .object({
@@ -408,7 +444,123 @@ export const adminSandboxDepositSchema = z
     }
   });
 
+export const createSandboxFundingRequestSchema = z
+  .object({
+    amountNgn: z
+      .number()
+      .finite('Enter a valid positive amount in NGN.')
+      .positive('Requested amount must be greater than zero.')
+      .max(500_000_000, 'Requested amount exceeds maximum sandbox test ceiling.')
+      .optional(),
+    amountMinor: z
+      .number()
+      .refine((v) => Number.isSafeInteger(v) && v > 0, {
+        message: 'amountMinor must be a positive safe integer in kobo.',
+      })
+      .max(50_000_000_000, 'Requested amount exceeds maximum sandbox test ceiling.')
+      .optional(),
+    reason: z
+      .string()
+      .trim()
+      .min(3, 'Enter a short reason for this sandbox funding request (at least 3 characters).')
+      .max(300, 'Reason must be 300 characters or fewer.'),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.amountNgn === undefined && data.amountMinor === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amountNgn'],
+        message: 'Provide a positive requested amount in NGN or minor units.',
+      });
+    }
+    if (data.amountNgn !== undefined && data.amountMinor !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amountMinor'],
+        message: 'Provide either amountNgn or amountMinor, not both.',
+      });
+    }
+  });
+
+export const approveFundingRequestSchema = z.object({}).strict();
+
+export const rejectFundingRequestSchema = z
+  .object({
+    rejectionReason: z
+      .string()
+      .trim()
+      .max(300, 'Rejection reason must be 300 characters or fewer.')
+      .optional()
+      .or(z.literal('')),
+  })
+  .strict();
+
 export const uuidParamSchema = z.string().uuid('Provide a valid UUID identifier.');
+
+export const walletWithdrawSchema = z
+  .object({
+    amountNgn: z
+      .number()
+      .finite('Enter a valid withdrawal amount in NGN.')
+      .positive('Withdrawal amount must be greater than zero.')
+      .max(500_000_000, 'Withdrawal amount exceeds maximum supported ceiling.')
+      .optional(),
+    amountMinor: z
+      .number()
+      .refine((v) => Number.isSafeInteger(v) && v > 0, {
+        message: 'amountMinor must be a positive safe integer in kobo.',
+      })
+      .max(50_000_000_000, 'Withdrawal amount exceeds maximum supported ceiling.')
+      .optional(),
+    narration: z
+      .string()
+      .trim()
+      .max(140, 'Narration must be 140 characters or fewer.')
+      .optional()
+      .or(z.literal('')),
+    idempotencyKey: z
+      .string()
+      .trim()
+      .min(8, 'Idempotency key must be at least 8 characters.')
+      .max(128, 'Idempotency key must be 128 characters or fewer.')
+      .regex(
+        /^[A-Za-z0-9._:-]+$/,
+        'Idempotency key may contain only letters, digits, dots, underscores, colons, and hyphens.',
+      )
+      .optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.amountNgn === undefined && data.amountMinor === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amountNgn'],
+        message: 'Provide a withdrawal amount in NGN or minor units.',
+      });
+    }
+    if (data.amountNgn !== undefined && data.amountMinor !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amountMinor'],
+        message: 'Provide either amountNgn or amountMinor, not both.',
+      });
+    }
+  });
+
+export const verifyCustomerBankSchema = z
+  .object({
+    bankCode: z
+      .string()
+      .trim()
+      .regex(/^\d{3,6}$/, 'Select a valid bank code (3 to 6 digits).'),
+    accountNumber: z
+      .string()
+      .trim()
+      .regex(NUBAN_REGEX, 'Nigerian bank account number must be exactly 10 digits.'),
+    bankName: z.string().trim().max(100).optional(),
+  })
+  .strict();
 
 
 

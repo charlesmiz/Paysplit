@@ -367,6 +367,8 @@ describe('Accounting Remediation — Unified Dual-Scope Double-Entry Ledger Inte
         walletId,
         allocationMethod: 'fixed',
         allocationAmountOrPercent: 300_000,
+        status: 'active',
+        confirmActivation: true,
       });
 
     await request(app)
@@ -379,6 +381,8 @@ describe('Accounting Remediation — Unified Dual-Scope Double-Entry Ledger Inte
         beneficiaryId: benId,
         allocationMethod: 'fixed',
         allocationAmountOrPercent: 200_000,
+        status: 'active',
+        confirmActivation: true,
       });
 
     const execRes = await request(app)
@@ -728,6 +732,8 @@ describe('Accounting Remediation — Unified Dual-Scope Double-Entry Ledger Inte
         walletId: wRes.body.data.id,
         allocationMethod: 'percentage',
         allocationAmountOrPercent: 50,
+        status: 'active',
+        confirmActivation: true,
       });
 
     const inflowId = inflowCheck.inflows[0]!.id;

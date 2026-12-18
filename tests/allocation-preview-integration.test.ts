@@ -272,7 +272,16 @@ describe(
           allocationAmountOrPercent: 200_000,
         });
 
-      // Rule 4 (Priority 4): Fixed ₦200,000 to active wallet -> shortfall against remaining ₦150,000!
+      const wOvercommit = await request(app)
+        .post('/api/v1/wallets')
+        .set('Authorization', `Bearer ${cust.sessionToken}`)
+        .send({ name: 'Big Goal', category: 'Savings', accentColor: '#7C3AED' });
+      const wLowPrio = await request(app)
+        .post('/api/v1/wallets')
+        .set('Authorization', `Bearer ${cust.sessionToken}`)
+        .send({ name: 'Side Reserve', category: 'Other', accentColor: '#F59E0B' });
+
+      // Rule 4 (Priority 4): Fixed ₦200,000 to Big Goal -> shortfall against remaining ₦150,000 (skipped without partial fulfillment)!
       await request(app)
         .post('/api/v1/split-rules')
         .set('Authorization', `Bearer ${cust.sessionToken}`)
@@ -280,12 +289,12 @@ describe(
           name: 'Overcommit Fixed',
           priority: 4,
           destinationType: 'wallet',
-          walletId: wActive.body.data.id,
+          walletId: wOvercommit.body.data.id,
           allocationMethod: 'fixed',
           allocationAmountOrPercent: 200_000,
         });
 
-      // Rule 5 (Priority 5): Small fixed ₦10,000 -> MUST be stopped after Rule 4 shortfall!
+      // Rule 5 (Priority 5): Small fixed ₦10,000 -> funded under FR-19 skip_and_continue (fits in remaining ₦150,000)!
       await request(app)
         .post('/api/v1/split-rules')
         .set('Authorization', `Bearer ${cust.sessionToken}`)
@@ -293,7 +302,7 @@ describe(
           name: 'Lower Priority Rule',
           priority: 5,
           destinationType: 'wallet',
-          walletId: wActive.body.data.id,
+          walletId: wLowPrio.body.data.id,
           allocationMethod: 'fixed',
           allocationAmountOrPercent: 10_000,
         });
@@ -323,10 +332,10 @@ describe(
       expect(p.inputSource).toBe('expected_monthly_salary_estimate');
       expect(p.isEstimate).toBe(true);
       expect(p.netInflowMinor).toBe(50_000_000);
-      expect(p.summary.totalAllocatedToWalletsMinor).toBe(15_000_000);
+      expect(p.summary.totalAllocatedToWalletsMinor).toBe(16_000_000); // 150k + 10k
       expect(p.summary.totalPlannedForBeneficiariesMinor).toBe(20_000_000);
-      expect(p.summary.totalAllocatedMinor).toBe(35_000_000);
-      expect(p.summary.unallocatedRemainderMinor).toBe(15_000_000);
+      expect(p.summary.totalAllocatedMinor).toBe(36_000_000);
+      expect(p.summary.unallocatedRemainderMinor).toBe(14_000_000);
       expect(
         p.summary.totalAllocatedToWalletsMinor +
           p.summary.totalPlannedForBeneficiariesMinor +

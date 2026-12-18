@@ -2,21 +2,26 @@ import * as React from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   Building,
+  CheckCircle2,
   ChevronRight,
   Edit3,
   Pause,
   Play,
   Plus,
   Search,
+  Split,
   Trash2,
   Wallet,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext.tsx';
 import { ApiRequestError, financeApi } from '../../lib/api-client.ts';
 import type {
   BeneficiaryDetailDTO,
   BeneficiaryDTO,
   LedgerTransactionDTO,
+  PayoutBankOptionDTO,
   WalletDetailDTO,
   WalletDTO,
 } from '../../shared/types/domain.ts';
@@ -63,6 +68,7 @@ export function DestinationsView({
   initialTab?: 'wallets' | 'beneficiaries';
   onNavigate: (path: string) => void;
 }) {
+  const { authContext } = useAuth();
   const [activeTab, setActiveTab] = React.useState<'wallets' | 'beneficiaries'>(
     initialTab,
   );
@@ -109,6 +115,7 @@ export function DestinationsView({
   const [wCategory, setWCategory] = React.useState<string>(
     WALLET_CATEGORIES[0],
   );
+  const [wDescription, setWDescription] = React.useState('');
   const [wTarget, setWTarget] = React.useState('');
   const [wNoTarget, setWNoTarget] = React.useState(false);
   const [wColor, setWColor] = React.useState<string>(WALLET_ACCENT_COLORS[0]);
@@ -119,22 +126,49 @@ export function DestinationsView({
     React.useState<WalletDTO | null>(null);
   const [deletingWallet, setDeletingWallet] = React.useState(false);
 
-  // Add / Edit Beneficiary Modal (P50)
+  // Add / Edit Beneficiary Modal (P50 + FR-12 bank lookup)
   const [benModalOpen, setBenModalOpen] = React.useState(false);
   const [editingBen, setEditingBen] = React.useState<BeneficiaryDTO | null>(
     null,
+  );
+  const [bankOptions, setBankOptions] = React.useState<PayoutBankOptionDTO[]>(
+    NIGERIAN_BANKS.map((b) => ({ name: b.name, code: b.code, logoUrl: null })),
+  );
+  const [bankProviderConfigured, setBankProviderConfigured] =
+    React.useState(false);
+  const [bBankCode, setBBankCode] = React.useState<string>(
+    NIGERIAN_BANKS[0].code,
   );
   const [bBankName, setBBankName] = React.useState<string>(
     NIGERIAN_BANKS[0].name,
   );
   const [bAccountNumber, setBAccountNumber] = React.useState('');
   const [bAccountName, setBAccountName] = React.useState('');
+  const [bVerifyingBank, setBVerifyingBank] = React.useState(false);
+  const [bBankVerifyNotice, setBBankVerifyNotice] = React.useState<{
+    tone: 'success' | 'info' | 'warning';
+    text: string;
+  } | null>(null);
   const [bCategory, setBCategory] = React.useState<string>(
     BENEFICIARY_CATEGORIES[0],
   );
   const [bNarration, setBNarration] = React.useState('');
   const [bSaving, setBSaving] = React.useState(false);
   const [modalError, setModalError] = React.useState<string | null>(null);
+
+  // Move Wallet -> Salary Account Modal (FR-11: two-step confirmation + stable idempotencyKey)
+  const [withdrawModalOpen, setWithdrawModalOpen] = React.useState(false);
+  const [withdrawStep, setWithdrawStep] = React.useState<'input' | 'confirm'>(
+    'input',
+  );
+  const [withdrawAmountNgn, setWithdrawAmountNgn] = React.useState('');
+  const [withdrawNarration, setWithdrawNarration] = React.useState('');
+  const [withdrawIdempotencyKey, setWithdrawIdempotencyKey] = React.useState<
+    string | null
+  >(null);
+  const [withdrawSaving, setWithdrawSaving] = React.useState(false);
+  const [withdrawError, setWithdrawError] = React.useState<string | null>(null);
+  const [detailNotice, setDetailNotice] = React.useState<string | null>(null);
 
   const loadAll = React.useCallback(async () => {
     setLoading(true);
@@ -164,6 +198,20 @@ export function DestinationsView({
   React.useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  React.useEffect(() => {
+    financeApi
+      .listBanks()
+      .then((res) => {
+        if (res.data.banks.length > 0) {
+          setBankOptions(res.data.banks);
+        }
+        setBankProviderConfigured(res.data.providerConfigured);
+      })
+      .catch(() => {
+        // Fallback static Nigerian bank list remains in place
+      });
+  }, []);
 
   const openWalletDetail = React.useCallback(async (walletId: string) => {
     setDetailLoading(true);
@@ -215,6 +263,7 @@ export function DestinationsView({
     setModalError(null);
     setWName('');
     setWCategory(WALLET_CATEGORIES[0]);
+    setWDescription('');
     setWTarget('');
     setWNoTarget(false);
     setWColor(WALLET_ACCENT_COLORS[0]);
@@ -226,6 +275,7 @@ export function DestinationsView({
     setModalError(null);
     setWName(w.name);
     setWCategory(w.category);
+    setWDescription(w.description ?? '');
     if (w.targetAmountMinor && w.targetAmountMinor > 0) {
       setWTarget(String(Math.round(w.targetAmountMinor / 100)));
       setWNoTarget(false);
@@ -237,11 +287,15 @@ export function DestinationsView({
     setWalletModalOpen(true);
   };
 
-  const handleSaveWallet = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitWalletForm = async (redirectToRule: boolean) => {
     setModalError(null);
     if (!wName.trim()) {
       setModalError('Enter a wallet name.');
+      return;
+    }
+    const trimmedDescription = wDescription.trim();
+    if (trimmedDescription.length > 200) {
+      setModalError('Wallet description must be 200 characters or fewer.');
       return;
     }
     const targetNum =
@@ -256,6 +310,7 @@ export function DestinationsView({
         await financeApi.updateWallet(editingWallet.id, {
           name: wName.trim(),
           category: wCategory,
+          description: trimmedDescription.length > 0 ? trimmedDescription : null,
           targetAmountNgn: targetNum,
           accentColor: wColor,
         });
@@ -265,13 +320,20 @@ export function DestinationsView({
           await openWalletDetail(editingWallet.id);
         }
       } else {
-        await financeApi.createWallet({
+        const created = await financeApi.createWallet({
           name: wName.trim(),
           category: wCategory,
+          description: trimmedDescription.length > 0 ? trimmedDescription : null,
           targetAmountNgn: targetNum,
           accentColor: wColor,
         });
         setWalletModalOpen(false);
+        if (redirectToRule) {
+          onNavigate(
+            `/split-rules?createFor=wallet&destinationId=${encodeURIComponent(created.data.id)}`,
+          );
+          return;
+        }
         await loadAll();
       }
     } catch (err) {
@@ -282,6 +344,78 @@ export function DestinationsView({
       );
     } finally {
       setWSaving(false);
+    }
+  };
+
+  const handleSaveWallet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitWalletForm(false);
+  };
+
+  const handleReviewWithdrawToSalaryAccount = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!walletDetail) return;
+    setWithdrawError(null);
+    const amountNum = Number(withdrawAmountNgn.trim());
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      setWithdrawError('Enter a valid amount greater than zero.');
+      return;
+    }
+    const requestedMinor = Math.round(amountNum * 100);
+    if (requestedMinor > walletDetail.wallet.balanceMinor) {
+      setWithdrawError(
+        `Amount exceeds the available balance in ${walletDetail.wallet.name} (${formatNgnFromMinor(walletDetail.wallet.balanceMinor)}).`,
+      );
+      return;
+    }
+    const generatedKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `wdr-${crypto.randomUUID()}`
+        : `wdr-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    setWithdrawIdempotencyKey(generatedKey);
+    setWithdrawStep('confirm');
+  };
+
+  const handleConfirmWithdrawToSalaryAccount = async () => {
+    if (!walletDetail || withdrawSaving) return;
+    setWithdrawError(null);
+    const amountNum = Number(withdrawAmountNgn.trim());
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      setWithdrawError('Enter a valid amount greater than zero.');
+      setWithdrawStep('input');
+      return;
+    }
+    const keyToSend =
+      withdrawIdempotencyKey ??
+      `wdr-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    if (!withdrawIdempotencyKey) {
+      setWithdrawIdempotencyKey(keyToSend);
+    }
+
+    setWithdrawSaving(true);
+    try {
+      const res = await financeApi.withdrawFromWallet(walletDetail.wallet.id, {
+        amountNgn: amountNum,
+        narration: withdrawNarration.trim() || undefined,
+        idempotencyKey: keyToSend,
+      });
+      setWithdrawModalOpen(false);
+      setWithdrawStep('input');
+      setWithdrawIdempotencyKey(null);
+      setWithdrawAmountNgn('');
+      setWithdrawNarration('');
+      setDetailNotice(
+        `Internal transfer completed: moved ${formatNgnFromMinor(res.data.amountMinor)} from ${walletDetail.wallet.name} back to your spendable PaySplit salary collection balance (Ref: ${res.data.reference}).`,
+      );
+      await Promise.all([loadAll(), openWalletDetail(walletDetail.wallet.id)]);
+    } catch (err) {
+      setWithdrawError(
+        err instanceof ApiRequestError
+          ? err.message
+          : 'Unable to move funds to salary account.',
+      );
+    } finally {
+      setWithdrawSaving(false);
     }
   };
 
@@ -309,7 +443,10 @@ export function DestinationsView({
   const openCreateBeneficiaryModal = () => {
     setEditingBen(null);
     setModalError(null);
-    setBBankName(NIGERIAN_BANKS[0].name);
+    setBBankVerifyNotice(null);
+    const firstBank = bankOptions[0] ?? NIGERIAN_BANKS[0];
+    setBBankCode(firstBank.code);
+    setBBankName(firstBank.name);
     setBAccountNumber('');
     setBAccountName('');
     setBCategory(BENEFICIARY_CATEGORIES[0]);
@@ -320,7 +457,14 @@ export function DestinationsView({
   const openEditBeneficiaryModal = (b: BeneficiaryDTO) => {
     setEditingBen(b);
     setModalError(null);
-    setBBankName(b.bankName);
+    setBBankVerifyNotice(null);
+    const matchedBank = bankOptions.find(
+      (opt) =>
+        (b.bankCode && opt.code === b.bankCode) ||
+        opt.name.toLowerCase() === b.bankName.toLowerCase(),
+    );
+    setBBankCode(matchedBank?.code ?? b.bankCode ?? bankOptions[0]?.code ?? '');
+    setBBankName(matchedBank?.name ?? b.bankName);
     setBAccountNumber('');
     setBAccountName(b.accountName);
     setBCategory(b.category);
@@ -328,8 +472,51 @@ export function DestinationsView({
     setBenModalOpen(true);
   };
 
-  const handleSaveBeneficiary = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleVerifyBeneficiaryBank = async () => {
+    setModalError(null);
+    setBBankVerifyNotice(null);
+    const digits = bAccountNumber.replace(/\D/g, '');
+    if (digits.length !== 10) {
+      setModalError('Enter a 10-digit Nigerian NUBAN before verifying.');
+      return;
+    }
+    if (!bBankCode) {
+      setModalError('Select a bank before verifying.');
+      return;
+    }
+    setBVerifyingBank(true);
+    try {
+      const res = await financeApi.verifyBeneficiaryBankAccount({
+        bankCode: bBankCode,
+        bankName: bBankName,
+        accountNumber: digits,
+      });
+      setBAccountName(res.data.accountName);
+      setBBankVerifyNotice({
+        tone: 'success',
+        text: `Verified with bank: ${res.data.accountName} (${res.data.accountNumberMasked}).`,
+      });
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.status === 503) {
+        setBBankVerifyNotice({
+          tone: 'info',
+          text: 'Live bank name lookup is currently unavailable in this environment. You can enter the exact account holder name manually below.',
+        });
+      } else {
+        setBBankVerifyNotice({
+          tone: 'warning',
+          text:
+            err instanceof ApiRequestError
+              ? err.message
+              : 'Could not verify account name right now. Please confirm details manually.',
+        });
+      }
+    } finally {
+      setBVerifyingBank(false);
+    }
+  };
+
+  const submitBeneficiaryForm = async (redirectToRule: boolean) => {
     setModalError(null);
     const digits = bAccountNumber.replace(/\D/g, '');
     if (!editingBen && digits.length !== 10) {
@@ -348,13 +535,15 @@ export function DestinationsView({
       setModalError('Enter the recipient account holder name.');
       return;
     }
-    const bank = NIGERIAN_BANKS.find((b) => b.name === bBankName);
+    const matchedBank = bankOptions.find(
+      (b) => b.code === bBankCode || b.name === bBankName,
+    );
     setBSaving(true);
     try {
       if (editingBen) {
         await financeApi.updateBeneficiary(editingBen.id, {
-          bankName: bBankName,
-          bankCode: bank?.code,
+          bankName: matchedBank?.name ?? bBankName,
+          bankCode: matchedBank?.code ?? (bBankCode || undefined),
           accountNumber: digits.length === 10 ? digits : undefined,
           accountName: bAccountName.trim(),
           category: bCategory,
@@ -369,15 +558,21 @@ export function DestinationsView({
           await openBeneficiaryDetail(editingBen.id);
         }
       } else {
-        await financeApi.createBeneficiary({
-          bankName: bBankName,
-          bankCode: bank?.code,
+        const created = await financeApi.createBeneficiary({
+          bankName: matchedBank?.name ?? bBankName,
+          bankCode: matchedBank?.code ?? (bBankCode || undefined),
           accountNumber: digits,
           accountName: bAccountName.trim(),
           category: bCategory,
           defaultNarration: bNarration.trim() || undefined,
         });
         setBenModalOpen(false);
+        if (redirectToRule) {
+          onNavigate(
+            `/split-rules?createFor=beneficiary&destinationId=${encodeURIComponent(created.data.id)}`,
+          );
+          return;
+        }
         await loadAll();
       }
     } catch (err) {
@@ -389,6 +584,11 @@ export function DestinationsView({
     } finally {
       setBSaving(false);
     }
+  };
+
+  const handleSaveBeneficiary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitBeneficiaryForm(false);
   };
 
   const handleToggleBeneficiaryStatus = async (b: BeneficiaryDTO) => {
@@ -547,6 +747,25 @@ export function DestinationsView({
                 </Select>
               </div>
               <div>
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="dest-w-desc">
+                    Description <span className="text-slate-400 font-normal">(optional)</span>
+                  </Label>
+                  <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                    {wDescription.length}/200
+                  </span>
+                </div>
+                <textarea
+                  id="dest-w-desc"
+                  rows={2}
+                  maxLength={200}
+                  value={wDescription}
+                  onChange={(e) => setWDescription(e.target.value)}
+                  placeholder="Add a short note about what this wallet is for..."
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 dark:border-[#263B59] bg-white dark:bg-[#0B1424] px-3.5 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-[#2DA9F8] focus:outline-none focus:ring-2 focus:ring-[#2DA9F8]/20 resize-none"
+                />
+              </div>
+              <div>
                 <Label htmlFor="dest-w-target">Budget Target Amount (₦)</Label>
                 <Input
                   id="dest-w-target"
@@ -588,7 +807,7 @@ export function DestinationsView({
                   ))}
                 </div>
               </div>
-              <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex justify-end gap-2">
+              <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex flex-wrap justify-end gap-2">
                 <Button
                   type="button"
                   variant="outline"
@@ -597,6 +816,19 @@ export function DestinationsView({
                 >
                   Cancel
                 </Button>
+                {!editingWallet && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    isLoading={wSaving}
+                    loadingLabel="Saving..."
+                    onClick={() => void submitWalletForm(true)}
+                  >
+                    <Split className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Save &amp; Create Rule</span>
+                  </Button>
+                )}
                 <Button
                   type="submit"
                   size="sm"
@@ -700,12 +932,19 @@ export function DestinationsView({
                 <Label htmlFor="ben-bank">Bank Name</Label>
                 <Select
                   id="ben-bank"
-                  value={bBankName}
-                  onChange={(e) => setBBankName(e.target.value)}
+                  value={bBankCode}
+                  onChange={(e) => {
+                    const selected = bankOptions.find(
+                      (opt) => opt.code === e.target.value,
+                    );
+                    setBBankCode(e.target.value);
+                    if (selected) setBBankName(selected.name);
+                    setBBankVerifyNotice(null);
+                  }}
                   className="mt-1.5"
                 >
-                  {NIGERIAN_BANKS.map((bank) => (
-                    <option key={bank.code} value={bank.name}>
+                  {bankOptions.map((bank) => (
+                    <option key={`${bank.code}-${bank.name}`} value={bank.code}>
                       {bank.name}
                     </option>
                   ))}
@@ -717,21 +956,44 @@ export function DestinationsView({
                     ? `New Account Number (leave blank to keep ${editingBen.accountNumberMasked})`
                     : 'Account Number (10 Digits)'}
                 </Label>
-                <Input
-                  id="ben-acct-num"
-                  value={bAccountNumber}
-                  onChange={(e) =>
-                    setBAccountNumber(
-                      e.target.value.replace(/\D/g, '').slice(0, 10),
-                    )
-                  }
-                  placeholder={
-                    editingBen ? editingBen.accountNumberMasked : '0123456789'
-                  }
-                  inputMode="numeric"
-                  className="mt-1.5 font-mono tabular-nums"
-                  required={!editingBen}
-                />
+                <div className="mt-1.5 flex items-center gap-2">
+                  <Input
+                    id="ben-acct-num"
+                    value={bAccountNumber}
+                    onChange={(e) => {
+                      setBAccountNumber(
+                        e.target.value.replace(/\D/g, '').slice(0, 10),
+                      );
+                      setBBankVerifyNotice(null);
+                    }}
+                    placeholder={
+                      editingBen ? editingBen.accountNumberMasked : '0123456789'
+                    }
+                    inputMode="numeric"
+                    className="font-mono tabular-nums"
+                    required={!editingBen}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                    disabled={bAccountNumber.replace(/\D/g, '').length !== 10}
+                    isLoading={bVerifyingBank}
+                    loadingLabel="Checking..."
+                    onClick={() => void handleVerifyBeneficiaryBank()}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Verify</span>
+                  </Button>
+                </div>
+                {bBankVerifyNotice && (
+                  <div className="mt-2">
+                    <AlertBanner tone={bBankVerifyNotice.tone}>
+                      {bBankVerifyNotice.text}
+                    </AlertBanner>
+                  </div>
+                )}
               </div>
               <div>
                 <Label htmlFor="ben-acct-name">Account Holder Name</Label>
@@ -744,8 +1006,9 @@ export function DestinationsView({
                   required
                 />
                 <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  Account name is independently verified with the destination
-                  bank prior to external payout release.
+                  {bankProviderConfigured
+                    ? 'Click Verify to auto-resolve the recipient name from the bank, or confirm it manually.'
+                    : 'Account name is also verified with the destination bank prior to external payout release.'}
                 </p>
               </div>
               <div>
@@ -775,7 +1038,7 @@ export function DestinationsView({
                   className="mt-1.5"
                 />
               </div>
-              <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex justify-end gap-2">
+              <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex flex-wrap justify-end gap-2">
                 <Button
                   type="button"
                   variant="outline"
@@ -784,6 +1047,19 @@ export function DestinationsView({
                 >
                   Cancel
                 </Button>
+                {!editingBen && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    isLoading={bSaving}
+                    loadingLabel="Saving..."
+                    onClick={() => void submitBeneficiaryForm(true)}
+                  >
+                    <Split className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Save &amp; Create Rule</span>
+                  </Button>
+                )}
                 <Button
                   type="submit"
                   size="sm"
@@ -794,6 +1070,258 @@ export function DestinationsView({
                 </Button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* FR-11: Move Funds from Wallet -> Spendable Salary Account Modal (Two-Step Confirmation) */}
+      {withdrawModalOpen && walletDetail && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/70 p-4 backdrop-blur-[3px]"
+          onClick={() => {
+            if (!withdrawSaving) {
+              setWithdrawModalOpen(false);
+              setWithdrawStep('input');
+              setWithdrawIdempotencyKey(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              withdrawStep === 'confirm'
+                ? 'Confirm Internal Transfer to Salary Account'
+                : 'Move Funds to Salary Account'
+            }
+          >
+            <ModalWaveHeader
+              title={
+                withdrawStep === 'confirm'
+                  ? 'Confirm Internal Transfer'
+                  : 'Move to Salary Account'
+              }
+              subtitle={
+                withdrawStep === 'confirm'
+                  ? 'Review the details below before committing this internal PaySplit ledger reallocation.'
+                  : `Move funds internally from "${walletDetail.wallet.name}" back to your spendable PaySplit salary balance.`
+              }
+              onClose={() => {
+                if (!withdrawSaving) {
+                  setWithdrawModalOpen(false);
+                  setWithdrawStep('input');
+                  setWithdrawIdempotencyKey(null);
+                }
+              }}
+            />
+
+            {withdrawStep === 'input' ? (
+              <form
+                onSubmit={handleReviewWithdrawToSalaryAccount}
+                className="p-6 space-y-4"
+              >
+                {withdrawError && (
+                  <AlertBanner tone="error">{withdrawError}</AlertBanner>
+                )}
+                <div className="rounded-xl border border-slate-200 dark:border-[#22344D] bg-slate-50 dark:bg-[#0B1424] px-4 py-3 text-xs flex items-center justify-between">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    Available in {walletDetail.wallet.name}
+                  </span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">
+                    {formatNgnFromMinor(walletDetail.wallet.balanceMinor)}
+                  </span>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between">
+                    <Label htmlFor="withdraw-amount-ngn">Amount (₦)</Label>
+                    {walletDetail.wallet.balanceMinor > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setWithdrawAmountNgn(
+                            (walletDetail.wallet.balanceMinor / 100).toFixed(2),
+                          )
+                        }
+                        className="text-[11px] font-semibold text-[#1897EB] hover:underline cursor-pointer"
+                      >
+                        Move Full Balance
+                      </button>
+                    )}
+                  </div>
+                  <Input
+                    id="withdraw-amount-ngn"
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    max={(walletDetail.wallet.balanceMinor / 100).toFixed(2)}
+                    value={withdrawAmountNgn}
+                    onChange={(e) => setWithdrawAmountNgn(e.target.value)}
+                    placeholder="e.g. 25000"
+                    className="mt-1.5 font-mono"
+                    required
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="withdraw-narration">
+                    Narration (Optional)
+                  </Label>
+                  <Input
+                    id="withdraw-narration"
+                    value={withdrawNarration}
+                    onChange={(e) => setWithdrawNarration(e.target.value)}
+                    placeholder="e.g. Reallocate funds back to salary balance"
+                    className="mt-1.5"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Internal PaySplit ledger reallocation only — no external bank
+                  withdrawal or provider payout is initiated. Applicable fee:{' '}
+                  <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                    ₦0.00
+                  </span>
+                  .
+                </p>
+                <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setWithdrawModalOpen(false);
+                      setWithdrawStep('input');
+                      setWithdrawIdempotencyKey(null);
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={walletDetail.wallet.balanceMinor <= 0}
+                  >
+                    Review Internal Transfer
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <div className="p-6 space-y-4">
+                {withdrawError && (
+                  <AlertBanner tone="error">{withdrawError}</AlertBanner>
+                )}
+
+                <div className="rounded-xl border border-[#CBE6FC] dark:border-[#1F3A5F] bg-[#F4FAFF] dark:bg-[#0B172B] p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Source Wallet
+                    </span>
+                    <span className="font-semibold text-slate-900 dark:text-white text-right">
+                      {walletDetail.wallet.name}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Destination Salary Account
+                    </span>
+                    <span className="font-semibold text-slate-900 dark:text-white text-right">
+                      {authContext?.salaryAccount?.bankName
+                        ? `${authContext.salaryAccount.bankName}`
+                        : 'PaySplit Salary Collection Account'}
+                      {authContext?.salaryAccount?.accountNumber
+                        ? ` · ${authContext.salaryAccount.accountNumber}`
+                        : ''}
+                    </span>
+                  </div>
+                  {authContext?.salaryAccount?.accountName && (
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        Account Name
+                      </span>
+                      <span className="font-medium text-slate-800 dark:text-slate-200 text-right">
+                        {authContext.salaryAccount.accountName}
+                      </span>
+                    </div>
+                  )}
+                  <div className="border-t border-[#CBE6FC]/80 dark:border-[#1F3A5F] pt-2.5 flex items-center justify-between gap-3">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Transfer Amount
+                    </span>
+                    <span className="font-mono text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+                      {formatNgnFromMinor(
+                        Math.round(Number(withdrawAmountNgn.trim() || 0) * 100),
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Applicable Fee
+                    </span>
+                    <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                      ₦0.00
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Remaining Wallet Balance
+                    </span>
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                      {formatNgnFromMinor(
+                        Math.max(
+                          0,
+                          walletDetail.wallet.balanceMinor -
+                            Math.round(
+                              Number(withdrawAmountNgn.trim() || 0) * 100,
+                            ),
+                        ),
+                      )}
+                    </span>
+                  </div>
+                  {withdrawNarration.trim() && (
+                    <div className="flex items-start justify-between gap-3">
+                      <span className="text-slate-500 dark:text-slate-400 shrink-0">
+                        Narration
+                      </span>
+                      <span className="text-slate-800 dark:text-slate-200 text-right break-words">
+                        {withdrawNarration.trim()}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <AlertBanner tone="info" title="Internal PaySplit Ledger Movement">
+                  This action reallocates funds internally from your{' '}
+                  <strong>{walletDetail.wallet.name}</strong> wallet back to
+                  your spendable PaySplit salary collection balance. It is not
+                  an external bank withdrawal and does not initiate an external
+                  provider payout.
+                </AlertBanner>
+
+                <div className="pt-3 border-t border-slate-100 dark:border-[#1E304A] flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={withdrawSaving}
+                    onClick={() => {
+                      setWithdrawError(null);
+                      setWithdrawStep('input');
+                    }}
+                  >
+                    Back to Edit
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleConfirmWithdrawToSalaryAccount}
+                    isLoading={withdrawSaving}
+                    loadingLabel="Confirming Transfer..."
+                  >
+                    Confirm &amp; Move Funds
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -847,6 +1375,11 @@ export function DestinationsView({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {w.category} · Created {formatShortDate(w.createdAt)}
             </p>
+            {w.description && (
+              <p className="text-sm text-slate-600 dark:text-slate-300 max-w-2xl">
+                {w.description}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -861,6 +1394,22 @@ export function DestinationsView({
             <Button
               variant="outline"
               size="sm"
+              disabled={w.balanceMinor <= 0}
+              onClick={() => {
+                setWithdrawError(null);
+                setWithdrawStep('input');
+                setWithdrawIdempotencyKey(null);
+                setWithdrawAmountNgn('');
+                setWithdrawNarration('');
+                setWithdrawModalOpen(true);
+              }}
+            >
+              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Move to Salary Account</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
               onClick={() => openEditWalletModal(w)}
             >
               <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -869,9 +1418,22 @@ export function DestinationsView({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => onNavigate('/split-rules')}
+              onClick={() => {
+                const existingRule = walletDetail.linkedRules[0];
+                if (existingRule) {
+                  onNavigate(
+                    `/split-rules?editRuleId=${encodeURIComponent(existingRule.id)}`,
+                  );
+                } else {
+                  onNavigate(
+                    `/split-rules?createFor=wallet&destinationId=${encodeURIComponent(w.id)}`,
+                  );
+                }
+              }}
             >
-              Reconfigure Rule
+              {walletDetail.linkedRules.length > 0
+                ? 'Reconfigure Rule'
+                : 'Create Split Rule'}
             </Button>
             <Button
               variant="outline"
@@ -885,6 +1447,9 @@ export function DestinationsView({
           </div>
         </div>
 
+        {detailNotice && (
+          <AlertBanner tone="success">{detailNotice}</AlertBanner>
+        )}
         {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
         {/* 4 IceCard KPIs */}
@@ -1187,10 +1752,23 @@ export function DestinationsView({
                 </h2>
                 <button
                   type="button"
-                  onClick={() => onNavigate('/split-rules')}
+                  onClick={() => {
+                    const existingRule = beneficiaryDetail.linkedRules[0];
+                    if (existingRule) {
+                      onNavigate(
+                        `/split-rules?editRuleId=${encodeURIComponent(existingRule.id)}`,
+                      );
+                    } else {
+                      onNavigate(
+                        `/split-rules?createFor=beneficiary&destinationId=${encodeURIComponent(b.id)}`,
+                      );
+                    }
+                  }}
                   className="text-xs font-semibold text-[#1897EB] hover:text-[#0F84D4] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
                 >
-                  Reconfigure Rule
+                  {beneficiaryDetail.linkedRules.length > 0
+                    ? 'Reconfigure Rule'
+                    : 'Create Split Rule'}
                 </button>
               </div>
               {beneficiaryDetail.linkedRules.length === 0 ? (
@@ -1416,6 +1994,11 @@ export function DestinationsView({
                       <h3 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
                         {w.name}
                       </h3>
+                      {w.description && (
+                        <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
+                          {w.description}
+                        </p>
+                      )}
                       <p className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
                         {formatNgnFromMinor(w.balanceMinor)}
                       </p>

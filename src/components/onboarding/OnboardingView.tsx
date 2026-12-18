@@ -94,7 +94,7 @@ export function OnboardingView({
     {
       id: 'identity',
       title: 'Identity Verification',
-      description: 'BVN, NIN, or International Passport verification',
+      description: 'Nigerian BVN or NIN sandbox verification',
       done: identityDone,
       active: !showProfileBasicsForm && !identityDone,
     },

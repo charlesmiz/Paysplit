@@ -3,9 +3,10 @@ import { adminAuth } from '../lib/firebase-admin.ts';
 import {
   assertResourceOwnership,
   isAdminRole,
+  isCustomerRole,
 } from '../lib/security/access-control.ts';
 import {
-  resolveProfileIdFromSessionToken,
+  resolveSessionFromToken,
   syncFirebaseUserAndHydrate,
 } from '../modules/auth/auth.service.ts';
 import { getAuthenticatedContextByProfileId } from '../modules/users/users.service.ts';
@@ -92,8 +93,14 @@ export function verifyMutationOrigin(
 
 /**
  * Resolves the caller's server-verified identity from:
- * 1. Authorization: Bearer <token> (either Firebase ID token or server session token)
- * 2. HttpOnly paysplit_session cookie
+ * 1. Explicit opaque server session token (`Authorization: Bearer <opaque>`)
+ * 2. HttpOnly `paysplit_session` cookie (cleared whenever Firebase sign-in or logout occurs)
+ * 3. Firebase ID token JWT (`Authorization: Bearer <jwt>`)
+ *
+ * Checking the server-issued `paysplit_session` cookie ahead of a Firebase JWT
+ * prevents a stale browser-persisted Firebase Google session (for example, an admin
+ * account left in IndexedDB) from silently overriding a newly established customer
+ * email/password cookie session after page reload.
  */
 export async function resolveOptionalAuth(
   req: AuthRequest,
@@ -101,47 +108,39 @@ export async function resolveOptionalAuth(
   next: NextFunction,
 ): Promise<void> {
   const authHeader = req.headers.authorization;
+  const bearerToken =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : undefined;
   const cookieToken =
     typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
       ? req.cookies[SESSION_COOKIE_NAME]
       : undefined;
 
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice('Bearer '.length).trim();
-    if (token) {
-      // First check if token is a server-issued session token (opaque base64url, no JWT dots)
-      if (!token.includes('.')) {
-        const profileId = await resolveProfileIdFromSessionToken(token);
-        if (profileId) {
-          const context = await getAuthenticatedContextByProfileId(profileId);
-          if (context) {
-            req.authContext = context;
-            req.authSource = 'bearer_session';
-            req.rawSessionToken = token;
-            next();
-            return;
-          }
-        }
-      } else {
-        // JWT format: verify cryptographically as Firebase ID token
-        try {
-          const decoded = await adminAuth.verifyIdToken(token);
-          const context = await syncFirebaseUserAndHydrate(decoded);
-          req.authContext = context;
-          req.authSource = 'firebase';
-          next();
-          return;
-        } catch (error) {
-          console.error('Firebase ID token verification failed:', error);
-        }
+  // 1. Opaque server-issued session token in Authorization header (no JWT dots)
+  if (bearerToken && !bearerToken.includes('.')) {
+    const resolved = await resolveSessionFromToken(bearerToken);
+    if (resolved) {
+      const context = await getAuthenticatedContextByProfileId(
+        resolved.profileId,
+      );
+      if (context) {
+        req.authContext = context;
+        req.authSource = 'bearer_session';
+        req.rawSessionToken = bearerToken;
+        next();
+        return;
       }
     }
   }
 
+  // 2. HttpOnly server-issued session cookie
   if (cookieToken) {
-    const profileId = await resolveProfileIdFromSessionToken(cookieToken);
-    if (profileId) {
-      const context = await getAuthenticatedContextByProfileId(profileId);
+    const resolved = await resolveSessionFromToken(cookieToken);
+    if (resolved) {
+      const context = await getAuthenticatedContextByProfileId(
+        resolved.profileId,
+      );
       if (context) {
         req.authContext = context;
         req.authSource = 'cookie';
@@ -149,6 +148,20 @@ export async function resolveOptionalAuth(
         next();
         return;
       }
+    }
+  }
+
+  // 3. Firebase ID token JWT in Authorization header
+  if (bearerToken && bearerToken.includes('.')) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(bearerToken);
+      const context = await syncFirebaseUserAndHydrate(decoded, 'any');
+      req.authContext = context;
+      req.authSource = 'firebase';
+      next();
+      return;
+    } catch (error) {
+      console.error('Firebase ID token verification failed:', error);
     }
   }
 
@@ -172,6 +185,13 @@ export async function requireAuth(
       res.status(403).json({
         error: 'This account is suspended.',
         code: 'ACCOUNT_SUSPENDED',
+      });
+      return;
+    }
+    if (req.authContext.profile.accountStatus === 'closed') {
+      res.status(403).json({
+        error: 'This account has been closed and can no longer be accessed.',
+        code: 'ACCOUNT_CLOSED',
       });
       return;
     }
@@ -220,6 +240,31 @@ export function requireAdmin(
     res.status(403).json({
       error: 'Administrator authorisation is required for this resource.',
       code: 'FORBIDDEN_ADMIN_ONLY',
+    });
+    return;
+  }
+
+  next();
+}
+
+export function requireCustomer(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!req.authContext) {
+    res.status(401).json({
+      error: 'Authentication required.',
+      code: 'UNAUTHENTICATED',
+    });
+    return;
+  }
+
+  if (!isCustomerRole(req.authContext.role)) {
+    res.status(403).json({
+      error:
+        'Customer account authorisation is required for this resource. Administrator sessions cannot access customer workspace endpoints.',
+      code: 'FORBIDDEN_CUSTOMER_ONLY',
     });
     return;
   }

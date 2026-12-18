@@ -23,7 +23,7 @@ describe('Vercel Production Hosting & Module Loading Architecture', () => {
       rewrites: Array<{ source: string; destination: string }>;
     };
 
-    expect(config.buildCommand).toBe('vite build');
+    expect(config.buildCommand).toBe('npm run build:vercel');
     expect(config.outputDirectory).toBe('dist');
     expect(config.functions['api/index.mjs']?.includeFiles).toContain(
       'dist-api/**',

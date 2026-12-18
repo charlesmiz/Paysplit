@@ -976,6 +976,8 @@ describe('Batch A — Integration: KYC Diagnostics, Historical Passport Read & P
         beneficiaryId,
         allocationMethod: 'fixed',
         allocationAmountOrPercent: 5000,
+        status: 'active',
+        confirmActivation: true,
       });
     expect(ruleRes.status).toBe(201);
 

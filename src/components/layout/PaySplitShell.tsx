@@ -1,8 +1,8 @@
 import * as React from 'react';
 import {
-  Bell,
   Check,
   ChevronDown,
+  ClipboardCheck,
   Copy,
   LogOut,
   Menu,
@@ -10,7 +10,10 @@ import {
   X,
 } from 'lucide-react';
 import { ThemeToggleButton } from '../../context/ThemeContext.tsx';
-import type { AuthenticatedContextDTO } from '../../shared/types/domain.ts';
+import type {
+  AdminSection,
+  AuthenticatedContextDTO,
+} from '../../shared/types/domain.ts';
 import { cn } from '../../shared/utilities/cn.ts';
 import { LandingBackdrop } from '../landing/LandingPageView.tsx';
 import { Button, ModalWaveHeader } from '../ui/primitives.tsx';
@@ -215,14 +218,6 @@ export function AuthShell({
         >
           Back to Home
         </button>
-        <span aria-hidden="true">&middot;</span>
-        <button
-          type="button"
-          onClick={() => onNavigate('/admin/login')}
-          className="hover:text-white transition-colors cursor-pointer"
-        >
-          Administrator Portal
-        </button>
       </div>
     </div>
   );
@@ -339,11 +334,11 @@ export function CustomerShell({
                     : '/onboarding',
                 )
               }
-              aria-label="Onboarding and verification checklist"
-              title="Onboarding & Verification Status"
+              aria-label="Setup and verification checklist"
+              title="Setup & Verification Status"
               className="relative inline-flex h-9 w-9 items-center justify-center rounded-full border border-slate-200 dark:border-[#263B59] bg-white dark:bg-[#132238] text-slate-600 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1B2E4B] hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
             >
-              <Bell className="h-4 w-4" aria-hidden="true" />
+              <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
               {!authContext.financialEligibility.isEligible && (
                 <span className="sr-only">Action needed</span>
               )}
@@ -619,10 +614,8 @@ export function AdminShell({
   children,
 }: {
   authContext: AuthenticatedContextDTO;
-  activeSection?: 'overview' | 'payouts' | 'users' | 'settings';
-  onSelectSection?: (
-    section: 'overview' | 'payouts' | 'users' | 'settings',
-  ) => void;
+  activeSection?: AdminSection;
+  onSelectSection?: (section: AdminSection) => void;
   onNavigate: (path: string) => void;
   onLogout: () => Promise<void>;
   children: React.ReactNode;
@@ -630,10 +623,13 @@ export function AdminShell({
   const [signingOut, setSigningOut] = React.useState(false);
 
   const navItems: Array<{
-    id: 'overview' | 'payouts' | 'users' | 'settings';
+    id: AdminSection;
     label: string;
   }> = [
     { id: 'overview', label: 'Overview' },
+    { id: 'transactions', label: 'Transactions' },
+    { id: 'test-runs', label: 'Test Runs' },
+    { id: 'funding-requests', label: 'Funding Requests' },
     { id: 'payouts', label: 'Payouts' },
     { id: 'users', label: 'Manage Users' },
     { id: 'settings', label: 'Settings' },

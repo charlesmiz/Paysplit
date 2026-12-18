@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import { and, desc, eq, inArray, or } from 'drizzle-orm';
 import {
   withActorDbContext,
   withSystemAuthDbContext,
+  type PaySplitDbTx,
 } from '../../db/index.ts';
 import {
   kycVerifications,
@@ -11,6 +13,10 @@ import {
   salaryInflows,
   type ProviderBankAccountRecord,
 } from '../../db/schema.ts';
+import {
+  PROFILE_CORE_COLUMNS,
+  type ProfileCoreRow,
+} from '../../db/schema-capabilities.ts';
 import {
   isSandboxAppModeActive,
   normalizeEnvValue,
@@ -26,7 +32,11 @@ import type {
 import {
   computeAccountScopedBalances,
 } from '../finance/ledger.service.ts';
-import { getAuthenticatedContextByProfileId } from '../users/users.service.ts';
+import {
+  getAuthenticatedContextByProfileId,
+  notifyCustomerByProfileId,
+} from '../users/users.service.ts';
+import { tryAutoExecuteSalaryAllocationForInflow } from '../allocations/allocation.service.ts';
 import { recordConfirmedSalaryCreditInTx } from './payment-recording.service.ts';
 import {
   SalaryProviderError,
@@ -206,7 +216,7 @@ export async function provisionSalaryCollectionAccount(actor: {
     | { kind: 'already_active' }
     | {
         kind: 'claimed';
-        profile: typeof profiles.$inferSelect;
+        profile: ProfileCoreRow;
         reference: string;
         idempotencyKey: string;
         existingProvisionedAt: Date | null;
@@ -215,7 +225,7 @@ export async function provisionSalaryCollectionAccount(actor: {
 
   const claim: ClaimResult = await withSystemAuthDbContext(async (tx) => {
     const [profile] = await tx
-      .select()
+      .select(PROFILE_CORE_COLUMNS)
       .from(profiles)
       .where(eq(profiles.id, actor.profileId))
       .limit(1);
@@ -562,7 +572,6 @@ export async function refreshSalaryCollectionAccount(actor: {
   profileId: string;
   role: UserRole;
 }): Promise<AuthenticatedContextDTO> {
-  const provider = getSalaryCollectionProvider();
   const [account] = await withActorDbContext(actor, (tx) =>
     tx
       .select()
@@ -580,6 +589,19 @@ export async function refreshSalaryCollectionAccount(actor: {
       'NO_PROVISIONED_ACCOUNT',
     );
   }
+
+  // Server-side guard: sandbox_internal fallback accounts are managed inside
+  // PaySplit and must NEVER invoke HePaid `getCollectionAccount`.
+  if (account.providerName === 'sandbox_internal') {
+    throw new SalaryAccountServiceError(
+      'Sandbox Test Salary Accounts are managed internally by PaySplit and do not sync with HePaid.',
+      400,
+      'SANDBOX_INTERNAL_ACCOUNT_NO_REFRESH',
+      false,
+    );
+  }
+
+  const provider = getSalaryCollectionProvider();
 
   try {
     const refreshed = await provider.getCollectionAccount(lookupRef);
@@ -801,7 +823,7 @@ export async function processHePaidWebhook(
     throw error;
   }
 
-  return withSystemAuthDbContext(async (tx) => {
+  const webhookResult = await withSystemAuthDbContext(async (tx) => {
     const now = new Date();
 
     // 1. Atomic event deduplication
@@ -825,7 +847,7 @@ export async function processHePaidWebhook(
 
     if (insertedEvents.length === 0) {
       return {
-        received: true,
+        received: true as const,
         duplicate: true,
         ignored: false,
         eventId: event.providerEventId,
@@ -845,7 +867,7 @@ export async function processHePaidWebhook(
         .where(eq(paymentWebhookEvents.id, webhookRowId));
 
       return {
-        received: true,
+        received: true as const,
         duplicate: false,
         ignored: true,
         eventId: event.providerEventId,
@@ -916,7 +938,7 @@ export async function processHePaidWebhook(
         .where(eq(paymentWebhookEvents.id, webhookRowId));
 
       return {
-        received: true,
+        received: true as const,
         duplicate: false,
         ignored: true,
         eventId: event.providerEventId,
@@ -958,7 +980,7 @@ export async function processHePaidWebhook(
         .where(eq(paymentWebhookEvents.id, webhookRowId));
 
       return {
-        received: true,
+        received: true as const,
         duplicate: false,
         ignored: true,
         eventId: event.providerEventId,
@@ -976,7 +998,7 @@ export async function processHePaidWebhook(
         .where(eq(paymentWebhookEvents.id, webhookRowId));
 
       return {
-        received: true,
+        received: true as const,
         duplicate: true,
         ignored: false,
         eventId: event.providerEventId,
@@ -993,18 +1015,203 @@ export async function processHePaidWebhook(
       .where(eq(paymentWebhookEvents.id, webhookRowId));
 
     return {
-      received: true,
+      received: true as const,
       duplicate: false,
       ignored: false,
       eventId: event.providerEventId,
       inflowId: recording.inflowId,
+      creditedProfileId: account.profileId,
     };
   });
+
+  if (webhookResult.inflowId && 'creditedProfileId' in webhookResult && webhookResult.creditedProfileId) {
+    const profileId = webhookResult.creditedProfileId;
+    const inflowId = webhookResult.inflowId;
+    const formattedAmount = (event.netAmountMinor / 100).toLocaleString('en-NG', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    void notifyCustomerByProfileId({
+      profileId,
+      preferenceKey: 'salaryArrivalAlerts',
+      kind: 'salary_received',
+      subject: `PaySplit salary received: ${event.currency} ${formattedAmount}`,
+      text: `A confirmed salary credit of ${event.currency} ${formattedAmount}${event.payerName ? ` from ${event.payerName}` : ''} has arrived in your dedicated PaySplit salary collection account (Ref: ${event.providerTransactionRef}).`,
+    });
+    // PRD v1.2 FR-18: Automatically execute active split rules on confirmed salary arrival
+    await tryAutoExecuteSalaryAllocationForInflow(profileId, inflowId);
+  }
+
+  return {
+    received: webhookResult.received,
+    duplicate: webhookResult.duplicate,
+    ignored: webhookResult.ignored,
+    eventId: webhookResult.eventId,
+    ...(webhookResult.inflowId ? { inflowId: webhookResult.inflowId } : {}),
+  };
 }
 
 export const SANDBOX_ADMIN_DEPOSIT_PROVIDER = 'sandbox_admin_deposit' as const;
 export const SANDBOX_ADMIN_DEPOSIT_SIMULATED_LABEL =
   'Simulated Pay-In — Not an actual HePaid payment.';
+export const SANDBOX_INTERNAL_ACCOUNT_PROVIDER = 'sandbox_internal' as const;
+export const SANDBOX_INTERNAL_BANK_NAME =
+  'PaySplit Sandbox Test Bank (Simulated)';
+export const SANDBOX_INTERNAL_BANK_CODE = '999';
+
+function buildSandboxInternalAccountNumber(profileId: string, salt = ''): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`paysplit-sandbox-nuban:${profileId}:${salt}`)
+    .digest();
+  const numeric = digest.readUInt32BE(0) % 100_000_000;
+  return `99${String(numeric).padStart(8, '0')}`;
+}
+
+/**
+ * Sandbox-only atomic internal Test Salary Account auto-provisioning.
+ *
+ * Strictly gated by `isSandboxAdminDepositEnabled()` (PAYSPLIT_APP_MODE=sandbox,
+ * HEPAID_ENV=sandbox, ENABLE_SANDBOX_ADMIN_DEPOSIT=true).
+ * - Never activates or modifies Live-mode accounts.
+ * - Never reopens frozen or closed accounts.
+ * - Preserves any already-active Test-mode salary account untouched.
+ */
+export async function ensureSandboxTestSalaryAccountInTx(
+  tx: PaySplitDbTx,
+  customer: {
+    id: string;
+    firstName: string;
+    lastName: string;
+  },
+): Promise<{
+  account: typeof salaryCollectionAccounts.$inferSelect;
+  autoProvisioned: boolean;
+}> {
+  if (!isSandboxAdminDepositEnabled()) {
+    throw new SalaryAccountServiceError(
+      'Sandbox test salary account provisioning is disabled in this environment.',
+      403,
+      'SANDBOX_DEPOSIT_FORBIDDEN',
+      false,
+    );
+  }
+
+  const [existing] = await tx
+    .select()
+    .from(salaryCollectionAccounts)
+    .where(eq(salaryCollectionAccounts.profileId, customer.id))
+    .limit(1);
+
+  if (
+    existing?.providerMode &&
+    existing.providerMode.trim().toLowerCase() === 'live'
+  ) {
+    throw new SalaryAccountServiceError(
+      'Sandbox test deposits cannot target a Live-mode salary collection account.',
+      403,
+      'LIVE_ACCOUNT_SIMULATION_FORBIDDEN',
+      false,
+    );
+  }
+
+  if (existing?.status === 'active') {
+    return { account: existing, autoProvisioned: false };
+  }
+
+  if (existing?.status === 'frozen' || existing?.status === 'closed') {
+    throw new SalaryAccountServiceError(
+      `Target customer salary account is ${existing.status} and cannot receive a sandbox deposit.`,
+      409,
+      'SALARY_ACCOUNT_NOT_ACTIVE',
+      false,
+    );
+  }
+
+  const now = new Date();
+  const compactId = customer.id.replace(/-/g, '').slice(0, 20);
+  const accountName =
+    `${customer.firstName} ${customer.lastName} (Sandbox Test)`.trim();
+
+  let accountNumber = buildSandboxInternalAccountNumber(customer.id);
+  const [collision] = await tx
+    .select({ id: salaryCollectionAccounts.id })
+    .from(salaryCollectionAccounts)
+    .where(eq(salaryCollectionAccounts.accountNumber, accountNumber))
+    .limit(1);
+  if (collision) {
+    accountNumber = buildSandboxInternalAccountNumber(
+      customer.id,
+      crypto.randomUUID(),
+    );
+  }
+
+  const providerReference = `sandbox-sa-${compactId}`;
+  const providerAccountId = `sbox_va_${compactId}`;
+  const providerAccounts: ProviderBankAccountRecord[] = [
+    {
+      bankCode: SANDBOX_INTERNAL_BANK_CODE,
+      bankName: SANDBOX_INTERNAL_BANK_NAME,
+      accountNumber,
+      accountName,
+    },
+  ];
+
+  if (existing) {
+    const [updated] = await tx
+      .update(salaryCollectionAccounts)
+      .set({
+        status: 'active',
+        currency: existing.currency || 'NGN',
+        providerName: SANDBOX_INTERNAL_ACCOUNT_PROVIDER,
+        providerReference,
+        providerAccountId,
+        providerMode: 'Test',
+        providerGateway: 'sandbox_internal',
+        providerAccountsJson: providerAccounts,
+        accountNumber,
+        accountName,
+        bankName: SANDBOX_INTERNAL_BANK_NAME,
+        bankCode: SANDBOX_INTERNAL_BANK_CODE,
+        failureCode: null,
+        failureReason: null,
+        provisioningStartedAt: null,
+        provisionedAt: existing.provisionedAt ?? now,
+        lastSyncedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(salaryCollectionAccounts.id, existing.id))
+      .returning();
+
+    return { account: updated, autoProvisioned: true };
+  }
+
+  const [inserted] = await tx
+    .insert(salaryCollectionAccounts)
+    .values({
+      profileId: customer.id,
+      accountPurpose: 'salary_collection',
+      status: 'active',
+      currency: 'NGN',
+      providerName: SANDBOX_INTERNAL_ACCOUNT_PROVIDER,
+      providerReference,
+      providerAccountId,
+      providerMode: 'Test',
+      providerGateway: 'sandbox_internal',
+      providerAccountsJson: providerAccounts,
+      accountNumber,
+      accountName,
+      bankName: SANDBOX_INTERNAL_BANK_NAME,
+      bankCode: SANDBOX_INTERNAL_BANK_CODE,
+      provisionedAt: now,
+      lastSyncedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
+
+  return { account: inserted, autoProvisioned: true };
+}
 
 /**
  * Strictly requires explicit financial-sandbox configuration and explicit opt-in:
@@ -1042,7 +1249,8 @@ export function isSandboxAdminDepositEnabled(): boolean {
  * - Persists initiating admin, target customer, amount, and reference in `payment_webhook_events`.
  * - Explicitly does NOT auto-trigger split allocation (deferred to Step 2).
  */
-export async function recordAdminSandboxSalaryDeposit(
+export async function recordAdminSandboxSalaryDepositInTx(
+  tx: PaySplitDbTx,
   adminActor: { profileId: string; role: UserRole },
   input: {
     profileId: string;
@@ -1099,12 +1307,13 @@ export async function recordAdminSandboxSalaryDeposit(
     input.payerName?.trim() || 'Sandbox Employer Payroll (Simulated)';
   const baseNarration =
     input.narration?.trim() || 'Sandbox test salary deposit';
-  const narration = baseNarration.toLowerCase().includes('simulated')
+  const narration = baseNarration
+    .toLowerCase()
+    .includes('not an actual hepaid payment')
     ? baseNarration
     : `${baseNarration} [Simulated Pay-In — Not an actual HePaid payment]`;
 
-  return withSystemAuthDbContext(async (tx) => {
-    const [targetProfile] = await tx
+  const [targetProfile] = await tx
       .select({
         id: profiles.id,
         accountStatus: profiles.accountStatus,
@@ -1264,6 +1473,44 @@ export async function recordAdminSandboxSalaryDeposit(
       confirmedAt: now.toISOString(),
       splitAutoExecuted: false,
     };
+}
+
+export async function recordAdminSandboxSalaryDeposit(
+  adminActor: { profileId: string; role: UserRole },
+  input: {
+    profileId: string;
+    amountMinor: number;
+    reference: string;
+    payerName?: string;
+    narration?: string;
+  },
+): Promise<AdminSandboxDepositResultDTO> {
+  const result = await withSystemAuthDbContext((tx) =>
+    recordAdminSandboxSalaryDepositInTx(tx, adminActor, input),
+  );
+
+  const formattedAmount = (result.amountMinor / 100).toLocaleString('en-NG', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   });
+  void notifyCustomerByProfileId({
+    profileId: result.profileId,
+    preferenceKey: 'salaryArrivalAlerts',
+    kind: 'salary_received',
+    subject: `PaySplit salary received: ${result.currency} ${formattedAmount}`,
+    text: `A confirmed sandbox salary credit of ${result.currency} ${formattedAmount} from ${result.payerName} has been posted to your PaySplit salary collection account (Ref: ${result.providerTransactionRef}).`,
+  });
+
+  // PRD v1.2 FR-18 / FR-32: Automatically execute active split rules when salary arrives
+  const autoExecution = await tryAutoExecuteSalaryAllocationForInflow(
+    result.profileId,
+    result.inflowId,
+  );
+
+  return {
+    ...result,
+    splitAutoExecuted: Boolean(autoExecution),
+    autoExecution,
+  };
 }
 

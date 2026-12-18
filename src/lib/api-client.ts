@@ -1,16 +1,31 @@
-import { firebaseAuth } from './firebase.ts';
+import { firebaseAuth, signOutFirebase } from './firebase.ts';
 import type {
+  AccountClosureCheckDTO,
+  AccountClosureResultDTO,
   AccountReconciliationResultDTO,
   AdminBeneficiaryPayoutDTO,
   AdminCustomerDetailDTO,
   AdminCustomerOverviewDTO,
+  AdminFundingRequestApproveResultDTO,
+  AdminFundingRequestsOverviewDTO,
+  AdminMetricsPeriod,
+  AdminMonthlySummaryBatchResultDTO,
+  AdminOverviewMetricsDTO,
   AdminPayoutsOverviewDTO,
   AdminRecentInflowDTO,
   AdminSandboxDepositResultDTO,
+  AdminSandboxFundingRequestDTO,
+  AdminTestRunDetailDTO,
+  AdminTestRunKind,
+  AdminTestRunsOverviewDTO,
+  AdminTransactionDetailDTO,
+  AdminTransactionSourceChannel,
+  AdminTransactionsPageDTO,
   AllocationExecutionResponseDTO,
   AllocationExecutionsOverviewDTO,
   AllocationMethod,
   AllocationPreviewResponseDTO,
+  AnalyticsPeriod,
   AuthenticatedContextDTO,
   BatchReconciliationResultDTO,
   BeneficiaryBankVerificationDTO,
@@ -18,21 +33,33 @@ import type {
   BeneficiaryDTO,
   BytidDocumentSandboxOutcome,
   CustomerAnalyticsDTO,
+  CustomerBankVerificationDTO,
   CustomerDashboardSummaryDTO,
+  CustomerSandboxFundingRequestsResponseDTO,
   DestinationType,
   KycLivenessSessionDTO,
   KycLivenessSessionPollDTO,
   KycPassportMode,
   KycStatusResponseDTO,
+  LedgerEntryStatus,
   LedgerTransactionDTO,
+  MonthlySplitSummaryDTO,
+  MonthlySummarySendResultDTO,
   NigerianIdentityType,
+  NotificationPreferencesDTO,
   PayoutBankOptionDTO,
   SalaryAccountStatusResponseDTO,
   SalaryProfileDTO,
+  SandboxFundingRequestDTO,
+  SandboxFundingRequestStatus,
   SplitDestinationType,
+  SplitRuleDetailDTO,
   SplitRuleDTO,
+  SplitRuleStatus,
+  TransactionStatus,
   WalletDetailDTO,
   WalletDTO,
+  WalletWithdrawalResultDTO,
 } from '../shared/types/domain.ts';
 
 /**
@@ -51,6 +78,7 @@ export class ApiRequestError extends Error {
     public readonly status: number,
     public readonly code?: string,
     public readonly fieldErrors?: Record<string, string[]>,
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'ApiRequestError';
@@ -114,6 +142,9 @@ export async function apiRequest<T>(
       payload?.fieldErrors && typeof payload.fieldErrors === 'object'
         ? (payload.fieldErrors as Record<string, string[]>)
         : undefined,
+      payload?.details && typeof payload.details === 'object'
+        ? (payload.details as Record<string, unknown>)
+        : undefined,
     );
   }
 
@@ -158,9 +189,8 @@ export const authApi = {
       sessionToken?: string;
       previewVerificationPath?: string;
     }>('/api/v1/auth/register', { method: 'POST', body: input });
-    if (res.sessionToken) {
-      setMemorySessionToken(res.sessionToken);
-    }
+    setMemorySessionToken(res.sessionToken ?? null);
+    await signOutFirebase().catch(() => {});
     return res;
   },
 
@@ -173,15 +203,13 @@ export const authApi = {
       data: AuthenticatedContextDTO;
       sessionToken?: string;
     }>('/api/v1/auth/login', { method: 'POST', body: input });
-    if (res.sessionToken) {
-      setMemorySessionToken(res.sessionToken);
-    }
+    setMemorySessionToken(res.sessionToken ?? null);
+    await signOutFirebase().catch(() => {});
     return res;
   },
 
   syncFirebase: async (idToken: string, adminPortal = false) => {
-    setMemorySessionToken(null);
-    return apiRequest<{ data: AuthenticatedContextDTO }>(
+    const res = await apiRequest<{ data: AuthenticatedContextDTO }>(
       '/api/v1/auth/firebase',
       {
         method: 'POST',
@@ -189,6 +217,8 @@ export const authApi = {
         explicitBearer: idToken,
       },
     );
+    setMemorySessionToken(null);
+    return res;
   },
 
   logout: async () => {
@@ -213,10 +243,12 @@ export const authApi = {
       { method: 'POST', body: { email } },
     ),
 
-  forgotPassword: (email: string) =>
+  forgotPassword: (email: string, adminPortal = false) =>
     apiRequest<{ sent: boolean; message: string }>(
-      '/api/v1/auth/forgot-password',
-      { method: 'POST', body: { email } },
+      adminPortal
+        ? '/api/v1/admin/forgot-password'
+        : '/api/v1/auth/forgot-password',
+      { method: 'POST', body: { email, adminPortal } },
     ),
 
   resetPassword: (input: {
@@ -224,10 +256,13 @@ export const authApi = {
     password: string;
     confirmPassword: string;
   }) =>
-    apiRequest<{ reset: boolean }>('/api/v1/auth/reset-password', {
-      method: 'POST',
-      body: input,
-    }),
+    apiRequest<{ reset: boolean; portalScope?: 'customer' | 'admin' }>(
+      '/api/v1/auth/reset-password',
+      {
+        method: 'POST',
+        body: input,
+      },
+    ),
 
   saveProfileBasics: (input: { countryCode: string; phoneNumber: string }) =>
     apiRequest<{ data: AuthenticatedContextDTO }>(
@@ -252,6 +287,81 @@ export const authApi = {
       body: input,
     }),
 
+  getNotificationPreferences: () =>
+    apiRequest<{ data: NotificationPreferencesDTO }>(
+      '/api/v1/profile/notifications',
+    ),
+
+  updateNotificationPreferences: (
+    patch: Partial<NotificationPreferencesDTO>,
+  ) =>
+    apiRequest<{ data: NotificationPreferencesDTO }>(
+      '/api/v1/profile/notifications',
+      {
+        method: 'PATCH',
+        body: patch,
+      },
+    ),
+
+  changeCustomerPassword: (input: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) =>
+    apiRequest<{ data: { changed: true; revokedOtherSessions: boolean } }>(
+      '/api/v1/profile/change-password',
+      {
+        method: 'POST',
+        body: input,
+      },
+    ),
+
+  checkAccountClosure: () =>
+    apiRequest<{ data: AccountClosureCheckDTO }>(
+      '/api/v1/profile/closure-check',
+    ),
+
+  closeCustomerAccount: async (input: {
+    currentPassword?: string;
+    confirmationPhrase: string;
+    acknowledgeIrreversible: boolean;
+    reason?: string;
+  }) => {
+    const res = await apiRequest<{ data: AccountClosureResultDTO }>(
+      '/api/v1/profile/close-account',
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+    setMemorySessionToken(null);
+    await signOutFirebase().catch(() => {});
+    return res;
+  },
+
+  updateAdminProfile: (input: {
+    firstName: string;
+    lastName: string;
+    phoneNumber?: string | null;
+  }) =>
+    apiRequest<{ data: AuthenticatedContextDTO }>('/api/v1/admin/profile', {
+      method: 'PATCH',
+      body: input,
+    }),
+
+  changeAdminPassword: (input: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) =>
+    apiRequest<{ data: { changed: true; revokedOtherSessions: boolean } }>(
+      '/api/v1/admin/change-password',
+      {
+        method: 'POST',
+        body: input,
+      },
+    ),
+
   getAdminBootstrapStatus: () =>
     apiRequest<{ hasAdmin: boolean; requiresSecret: boolean }>(
       '/api/v1/admin/bootstrap-status',
@@ -272,6 +382,7 @@ export const authApi = {
     if (res.sessionToken) {
       setMemorySessionToken(res.sessionToken);
     }
+    await signOutFirebase().catch(() => {});
     return res;
   },
 
@@ -317,6 +428,85 @@ export const authApi = {
     apiRequest<{ data: AdminSandboxDepositResultDTO }>(
       '/api/v1/admin/salary-accounts/sandbox-deposit',
       { method: 'POST', body: input },
+    ),
+
+  getAdminOverviewMetrics: (period: AdminMetricsPeriod = '30d') =>
+    apiRequest<{ data: AdminOverviewMetricsDTO }>(
+      `/api/v1/admin/overview-metrics?period=${encodeURIComponent(period)}`,
+    ),
+
+  listAdminTransactions: (params?: {
+    search?: string;
+    profileId?: string;
+    category?: string;
+    status?: TransactionStatus;
+    sourceChannel?: AdminTransactionSourceChannel;
+    dateFrom?: string;
+    dateTo?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.profileId) qs.set('profileId', params.profileId);
+    if (params?.category) qs.set('category', params.category);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.sourceChannel) qs.set('sourceChannel', params.sourceChannel);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ data: AdminTransactionsPageDTO }>(
+      `/api/v1/admin/transactions${suffix}`,
+    );
+  },
+
+  getAdminTransactionDetail: (transactionId: string) =>
+    apiRequest<{ data: AdminTransactionDetailDTO }>(
+      `/api/v1/admin/transactions/${encodeURIComponent(transactionId)}`,
+    ),
+
+  listAdminTestRuns: (params?: {
+    kind?: AdminTestRunKind;
+    profileId?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.kind) qs.set('kind', params.kind);
+    if (params?.profileId) qs.set('profileId', params.profileId);
+    if (params?.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ data: AdminTestRunsOverviewDTO }>(
+      `/api/v1/admin/test-runs${suffix}`,
+    );
+  },
+
+  getAdminTestRunDetail: (runId: string) =>
+    apiRequest<{ data: AdminTestRunDetailDTO }>(
+      `/api/v1/admin/test-runs/${encodeURIComponent(runId)}`,
+    ),
+
+  getMonthlySplitSummary: (month?: string) => {
+    const qs = month ? `?month=${encodeURIComponent(month)}` : '';
+    return apiRequest<{ data: MonthlySplitSummaryDTO }>(
+      `/api/v1/notifications/monthly-summary${qs}`,
+    );
+  },
+
+  sendMonthlySplitSummary: (month?: string) =>
+    apiRequest<{ data: MonthlySummarySendResultDTO }>(
+      '/api/v1/notifications/monthly-summary/send',
+      { method: 'POST', body: month ? { month } : {} },
+    ),
+
+  runAdminMonthlySplitSummaries: (input?: {
+    month?: string;
+    profileId?: string;
+  }) =>
+    apiRequest<{ data: AdminMonthlySummaryBatchResultDTO }>(
+      '/api/v1/admin/notifications/monthly-summary/run',
+      { method: 'POST', body: input ?? {} },
     ),
 };
 
@@ -459,14 +649,62 @@ export const salaryAccountApi = {
     }>('/api/v1/salary-account/reconcile', { method: 'POST', body: {} }),
 };
 
+export const sandboxFundingApi = {
+  listCustomerRequests: () =>
+    apiRequest<{ data: CustomerSandboxFundingRequestsResponseDTO }>(
+      '/api/v1/sandbox-funding-requests',
+    ),
+
+  createRequest: (input: {
+    amountNgn?: number;
+    amountMinor?: number;
+    reason: string;
+  }) =>
+    apiRequest<{ data: SandboxFundingRequestDTO }>(
+      '/api/v1/sandbox-funding-requests',
+      { method: 'POST', body: input },
+    ),
+
+  listAdminRequests: (status?: SandboxFundingRequestStatus) => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return apiRequest<{ data: AdminFundingRequestsOverviewDTO }>(
+      `/api/v1/admin/funding-requests${qs}`,
+    );
+  },
+
+  approveRequest: (requestId: string) =>
+    apiRequest<{ data: AdminFundingRequestApproveResultDTO }>(
+      `/api/v1/admin/funding-requests/${encodeURIComponent(requestId)}/approve`,
+      { method: 'POST', body: {} },
+    ),
+
+  rejectRequest: (requestId: string, input?: { rejectionReason?: string }) =>
+    apiRequest<{ data: AdminSandboxFundingRequestDTO }>(
+      `/api/v1/admin/funding-requests/${encodeURIComponent(requestId)}/reject`,
+      { method: 'POST', body: input ?? {} },
+    ),
+};
+
 export const financeApi = {
   getDashboardSummary: () =>
     apiRequest<{ data: CustomerDashboardSummaryDTO }>(
       '/api/v1/dashboard/summary',
     ),
 
-  getAnalytics: () =>
-    apiRequest<{ data: CustomerAnalyticsDTO }>('/api/v1/analytics'),
+  getAnalytics: (params?: {
+    period?: AnalyticsPeriod;
+    dateFrom?: string;
+    dateTo?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.period) qs.set('period', params.period);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ data: CustomerAnalyticsDTO }>(
+      `/api/v1/analytics${suffix}`,
+    );
+  },
 
   getSalaryProfile: () =>
     apiRequest<{ data: SalaryProfileDTO }>('/api/v1/salary-profile'),
@@ -483,10 +721,16 @@ export const financeApi = {
 
   listTransactions: (params?: {
     destinationType?: DestinationType;
+    status?: LedgerEntryStatus;
+    dateFrom?: string;
+    dateTo?: string;
     search?: string;
   }) => {
     const qs = new URLSearchParams();
     if (params?.destinationType) qs.set('destinationType', params.destinationType);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
     if (params?.search) qs.set('search', params.search);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return apiRequest<{ data: LedgerTransactionDTO[] }>(
@@ -494,7 +738,27 @@ export const financeApi = {
     );
   },
 
-  exportTransactionsCsv: () => apiDownloadText('/api/v1/transactions/export'),
+  getTransaction: (transactionId: string) =>
+    apiRequest<{ data: LedgerTransactionDTO }>(
+      `/api/v1/transactions/${encodeURIComponent(transactionId)}`,
+    ),
+
+  exportTransactionsCsv: (params?: {
+    destinationType?: DestinationType;
+    status?: LedgerEntryStatus;
+    dateFrom?: string;
+    dateTo?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.destinationType) qs.set('destinationType', params.destinationType);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    if (params?.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiDownloadText(`/api/v1/transactions/export${suffix}`);
+  },
 
   listWallets: () => apiRequest<{ data: WalletDTO[] }>('/api/v1/wallets'),
 
@@ -506,6 +770,7 @@ export const financeApi = {
   createWallet: (input: {
     name: string;
     category: string;
+    description?: string | null;
     targetAmountNgn?: number | null;
     accentColor: string;
   }) =>
@@ -519,6 +784,7 @@ export const financeApi = {
     input: {
       name?: string;
       category?: string;
+      description?: string | null;
       targetAmountNgn?: number | null;
       accentColor?: string;
       status?: 'active' | 'archived';
@@ -529,10 +795,43 @@ export const financeApi = {
       { method: 'PATCH', body: input },
     ),
 
+  withdrawFromWallet: (
+    walletId: string,
+    input: {
+      amountNgn?: number;
+      amountMinor?: number;
+      narration?: string;
+      idempotencyKey?: string;
+    },
+  ) =>
+    apiRequest<{ data: WalletWithdrawalResultDTO }>(
+      `/api/v1/wallets/${encodeURIComponent(walletId)}/withdraw`,
+      { method: 'POST', body: input },
+    ),
+
   deleteWallet: (walletId: string) =>
     apiRequest<{ deleted: boolean }>(
       `/api/v1/wallets/${encodeURIComponent(walletId)}`,
       { method: 'DELETE' },
+    ),
+
+  listBanks: () =>
+    apiRequest<{
+      data: {
+        banks: PayoutBankOptionDTO[];
+        providerConfigured: boolean;
+        providerName: string;
+      };
+    }>('/api/v1/banks'),
+
+  verifyBeneficiaryBankAccount: (input: {
+    bankCode: string;
+    accountNumber: string;
+    bankName?: string;
+  }) =>
+    apiRequest<{ data: CustomerBankVerificationDTO }>(
+      '/api/v1/beneficiaries/verify-bank',
+      { method: 'POST', body: input },
     ),
 
   listBeneficiaries: () =>
@@ -579,8 +878,37 @@ export const financeApi = {
       { method: 'DELETE' },
     ),
 
-  listSplitRules: () =>
-    apiRequest<{ data: SplitRuleDTO[] }>('/api/v1/split-rules'),
+  listSplitRules: (params?: {
+    status?: SplitRuleStatus;
+    destinationType?: SplitDestinationType;
+    allocationMethod?: AllocationMethod;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.destinationType) qs.set('destinationType', params.destinationType);
+    if (params?.allocationMethod) {
+      qs.set('allocationMethod', params.allocationMethod);
+    }
+    if (params?.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ data: SplitRuleDTO[] }>(
+      `/api/v1/split-rules${suffix}`,
+    );
+  },
+
+  getSplitRuleDetail: (
+    ruleId: string,
+    params?: { limit?: number; offset?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ data: SplitRuleDetailDTO }>(
+      `/api/v1/split-rules/${encodeURIComponent(ruleId)}${suffix}`,
+    );
+  },
 
   createSplitRule: (input: {
     name: string;
@@ -590,6 +918,8 @@ export const financeApi = {
     beneficiaryId?: string | null;
     allocationMethod: AllocationMethod;
     allocationAmountOrPercent: number;
+    status?: 'draft' | 'active';
+    confirmActivation?: boolean;
   }) =>
     apiRequest<{ data: SplitRuleDTO }>('/api/v1/split-rules', {
       method: 'POST',
@@ -603,12 +933,19 @@ export const financeApi = {
       priority?: number;
       allocationMethod?: AllocationMethod;
       allocationAmountOrPercent?: number;
-      status?: 'active' | 'paused';
+      status?: SplitRuleStatus;
+      confirmActivation?: boolean;
     },
   ) =>
     apiRequest<{ data: SplitRuleDTO }>(
       `/api/v1/split-rules/${encodeURIComponent(ruleId)}`,
       { method: 'PATCH', body: input },
+    ),
+
+  activateSplitRule: (ruleId: string) =>
+    apiRequest<{ data: SplitRuleDTO }>(
+      `/api/v1/split-rules/${encodeURIComponent(ruleId)}/activate`,
+      { method: 'POST', body: { confirmActivation: true } },
     ),
 
   deleteSplitRule: (ruleId: string) =>

@@ -55,6 +55,7 @@ export const loginSchema = z.object({
 
 export const forgotPasswordSchema = z.object({
   email: emailSchema,
+  adminPortal: z.boolean().optional().default(false),
 });
 
 export const resetPasswordSchema = z
@@ -130,6 +131,61 @@ export const profileUpdateSchema = z
       }
     }
   });
+
+export const notificationPreferencesUpdateSchema = z
+  .object({
+    salaryArrivalAlerts: z.boolean().optional(),
+    disbursementReceipts: z.boolean().optional(),
+    failedTransferAlerts: z.boolean().optional(),
+    kycStatusUpdates: z.boolean().optional(),
+    monthlySplitSummary: z.boolean().optional(),
+  })
+  .strict();
+
+export const adminProfileUpdateSchema = z
+  .object({
+    firstName: nameSchema,
+    lastName: nameSchema,
+    phoneNumber: z.string().trim().max(24).nullable().optional(),
+  })
+  .strict();
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z
+      .string()
+      .min(1, 'Current password is required.')
+      .max(128),
+    newPassword: passwordPolicySchema,
+    confirmPassword: z.string().min(1, 'Please confirm your new password.'),
+  })
+  .strict()
+  .refine((data) => data.newPassword === data.confirmPassword, {
+    message: 'New passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+export const closeCustomerAccountSchema = z
+  .object({
+    confirmClosure: z
+      .boolean()
+      .refine((v) => v === true, {
+        message: 'Please confirm that you understand your account will be closed.',
+      }),
+    confirmationText: z
+      .string()
+      .trim()
+      .refine((v) => v === 'CLOSE ACCOUNT', {
+        message: 'Type CLOSE ACCOUNT exactly to confirm account closure.',
+      }),
+    currentPassword: z.string().min(1).max(128).optional(),
+    reason: z
+      .string()
+      .trim()
+      .max(300, 'Closure reason must be 300 characters or fewer.')
+      .optional(),
+  })
+  .strict();
 
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;

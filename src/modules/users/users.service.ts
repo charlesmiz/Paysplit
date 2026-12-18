@@ -5,18 +5,30 @@ import {
   type PaySplitDbTx,
 } from '../../db/index.ts';
 import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
   kycAuditEvents,
   kycVerifications,
   onboardingProgress,
   profiles,
   salaryCollectionAccounts,
   userRoles,
+  type NotificationPreferencesRecord,
 } from '../../db/schema.ts';
 import {
+  PROFILE_CORE_COLUMNS,
+  readNotificationPreferencesInTx,
+  writeNotificationPreferencesInTx,
+} from '../../db/schema-capabilities.ts';
+import {
   evaluateFinancialEligibility,
+  isAdminRole,
   resolveNextOnboardingStep,
 } from '../../lib/security/access-control.ts';
 import { isSandboxAppModeActive } from '../../lib/security/app-mode.ts';
+import {
+  sendTransactionalNotificationEmailSafe,
+  type TransactionalEmailKind,
+} from '../auth/email.adapter.ts';
 import { auditEventsIndicateSandboxApproval } from '../kyc/providers/bytid-sandbox-fixtures.ts';
 import {
   getCountryByCode,
@@ -25,11 +37,33 @@ import {
 } from '../../shared/constants/countries.ts';
 import type {
   AuthenticatedContextDTO,
+  NotificationPreferencesDTO,
   UserRole,
 } from '../../shared/types/domain.ts';
 
+export function normalizeNotificationPreferences(
+  raw: Partial<NotificationPreferencesDTO> | null | undefined,
+): NotificationPreferencesDTO {
+  return {
+    salaryArrivalAlerts:
+      raw?.salaryArrivalAlerts ?? DEFAULT_NOTIFICATION_PREFERENCES.salaryArrivalAlerts,
+    disbursementReceipts:
+      raw?.disbursementReceipts ?? DEFAULT_NOTIFICATION_PREFERENCES.disbursementReceipts,
+    failedTransferAlerts:
+      raw?.failedTransferAlerts ?? DEFAULT_NOTIFICATION_PREFERENCES.failedTransferAlerts,
+    kycStatusUpdates:
+      raw?.kycStatusUpdates ?? DEFAULT_NOTIFICATION_PREFERENCES.kycStatusUpdates,
+    monthlySplitSummary:
+      raw?.monthlySplitSummary ?? DEFAULT_NOTIFICATION_PREFERENCES.monthlySplitSummary,
+  };
+}
+
 export function buildAuthenticatedContext(record: {
-  profile: typeof profiles.$inferSelect;
+  profile: Pick<
+    typeof profiles.$inferSelect,
+    keyof typeof PROFILE_CORE_COLUMNS
+  >;
+  notificationPreferences?: Partial<NotificationPreferencesRecord> | null;
   roleRow: typeof userRoles.$inferSelect | null;
   onboardingRow: typeof onboardingProgress.$inferSelect | null;
   kycRow: typeof kycVerifications.$inferSelect | null;
@@ -111,6 +145,9 @@ export function buildAuthenticatedContext(record: {
         ? record.profile.emailVerifiedAt.toISOString()
         : null,
       accountStatus: record.profile.accountStatus,
+      notificationPreferences: normalizeNotificationPreferences(
+        record.notificationPreferences,
+      ),
       createdAt: record.profile.createdAt.toISOString(),
       updatedAt: record.profile.updatedAt.toISOString(),
     },
@@ -186,7 +223,7 @@ async function queryContextInTx(
   profileId: string,
 ): Promise<AuthenticatedContextDTO | null> {
   const [profile] = await tx
-    .select()
+    .select(PROFILE_CORE_COLUMNS)
     .from(profiles)
     .where(eq(profiles.id, profileId))
     .limit(1);
@@ -233,8 +270,14 @@ async function queryContextInTx(
     kycSandboxOnly = auditEventsIndicateSandboxApproval(recentAudits);
   }
 
+  const notificationPreferences = await readNotificationPreferencesInTx(
+    tx,
+    profile.id,
+  );
+
   return buildAuthenticatedContext({
     profile,
+    notificationPreferences,
     roleRow: roleRow ?? null,
     onboardingRow: onboardingRow ?? null,
     kycRow: kycRow ?? null,
@@ -401,5 +444,176 @@ export async function updateOwnProfile(
     throw new Error('Unable to update profile settings. Please try again.', {
       cause: error,
     });
+  }
+}
+
+export async function getNotificationPreferencesForUser(actor: {
+  profileId: string;
+  role: UserRole;
+}): Promise<NotificationPreferencesDTO> {
+  const raw = await withActorDbContext(actor, (tx) =>
+    readNotificationPreferencesInTx(tx, actor.profileId),
+  );
+  return normalizeNotificationPreferences(raw);
+}
+
+export async function updateNotificationPreferencesForUser(
+  actor: { profileId: string; role: UserRole },
+  patch: Partial<NotificationPreferencesDTO>,
+): Promise<NotificationPreferencesDTO> {
+  return withActorDbContext(actor, async (tx) => {
+    const existing = await readNotificationPreferencesInTx(tx, actor.profileId);
+
+    const current = normalizeNotificationPreferences(existing);
+    const merged: NotificationPreferencesDTO = {
+      salaryArrivalAlerts:
+        typeof patch.salaryArrivalAlerts === 'boolean'
+          ? patch.salaryArrivalAlerts
+          : current.salaryArrivalAlerts,
+      disbursementReceipts:
+        typeof patch.disbursementReceipts === 'boolean'
+          ? patch.disbursementReceipts
+          : current.disbursementReceipts,
+      failedTransferAlerts:
+        typeof patch.failedTransferAlerts === 'boolean'
+          ? patch.failedTransferAlerts
+          : current.failedTransferAlerts,
+      kycStatusUpdates:
+        typeof patch.kycStatusUpdates === 'boolean'
+          ? patch.kycStatusUpdates
+          : current.kycStatusUpdates,
+      monthlySplitSummary:
+        typeof patch.monthlySplitSummary === 'boolean'
+          ? patch.monthlySplitSummary
+          : current.monthlySplitSummary,
+    };
+
+    await writeNotificationPreferencesInTx(tx, actor.profileId, merged);
+
+    return merged;
+  });
+}
+
+export async function updateAdminOwnProfile(
+  actor: { profileId: string; role: UserRole },
+  input: {
+    firstName: string;
+    lastName: string;
+    phoneNumber?: string | null;
+  },
+): Promise<AuthenticatedContextDTO> {
+  if (!isAdminRole(actor.role)) {
+    throw new Error('Administrator privileges are required.');
+  }
+
+  const firstName = input.firstName.trim();
+  const lastName = input.lastName.trim();
+  if (firstName.length < 2 || lastName.length < 2) {
+    throw new Error('First name and last name must be at least 2 characters.');
+  }
+
+  let normalizedPhone: string | null | undefined;
+  if (input.phoneNumber !== undefined) {
+    const raw = (input.phoneNumber ?? '').trim();
+    if (!raw) {
+      normalizedPhone = null;
+    } else {
+      const checked = normalizeAndValidatePhone('NG', raw);
+      if (checked.valid) {
+        normalizedPhone = checked.e164;
+      } else if (/^\+?[0-9\s\-()]{7,20}$/.test(raw)) {
+        normalizedPhone = raw;
+      } else {
+        throw new Error('Please provide a valid contact phone number.');
+      }
+    }
+  }
+
+  const now = new Date();
+  await withActorDbContext(actor, async (tx) => {
+    await tx
+      .update(profiles)
+      .set({
+        firstName,
+        lastName,
+        ...(normalizedPhone !== undefined
+          ? { phoneNumber: normalizedPhone }
+          : {}),
+        updatedAt: now,
+      })
+      .where(eq(profiles.id, actor.profileId));
+  });
+
+  console.info('[PaySplit Audit] Administrator profile updated', {
+    profileId: actor.profileId,
+    role: actor.role,
+    updatedAt: now.toISOString(),
+  });
+
+  const updated = await getAuthenticatedContextByProfileId(
+    actor.profileId,
+    actor,
+  );
+  if (!updated) {
+    throw new Error('Administrator profile could not be reloaded.');
+  }
+  return updated;
+}
+
+/**
+ * Non-blocking preference-aware transactional email notification helper (PRD v1.2 FR-24).
+ * Never throws or rolls back financial transactions.
+ */
+export async function notifyCustomerByProfileId(params: {
+  profileId: string;
+  preferenceKey: keyof NotificationPreferencesDTO;
+  kind: Exclude<
+    TransactionalEmailKind,
+    'email_verification' | 'password_reset' | 'security_notice'
+  >;
+  subject: string;
+  text: string;
+  actionUrl?: string;
+}): Promise<void> {
+  try {
+    const target = await withSystemAuthDbContext(async (tx) => {
+      const [row] = await tx
+        .select({
+          email: profiles.email,
+          firstName: profiles.firstName,
+        })
+        .from(profiles)
+        .where(eq(profiles.id, params.profileId))
+        .limit(1);
+      if (!row?.email) return null;
+      const rawPrefs = await readNotificationPreferencesInTx(tx, params.profileId);
+      return {
+        email: row.email,
+        firstName: row.firstName,
+        prefs: normalizeNotificationPreferences(rawPrefs),
+      };
+    });
+    if (!target) return;
+
+    if (!target.prefs[params.preferenceKey]) return;
+
+    const bodyLines = [
+      params.text,
+      ...(params.actionUrl ? [`Details: ${params.actionUrl}`] : []),
+    ];
+
+    await sendTransactionalNotificationEmailSafe({
+      to: target.email,
+      firstName: target.firstName,
+      subject: params.subject,
+      headline: params.subject,
+      bodyLines,
+      kind: params.kind,
+    });
+  } catch (err) {
+    console.warn(
+      `[PaySplit Notification] Non-blocking ${params.kind} notification failed:`,
+      err instanceof Error ? err.message : 'Unknown error',
+    );
   }
 }

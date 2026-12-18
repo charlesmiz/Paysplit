@@ -43,6 +43,48 @@
       "when": 1797340800000,
       "tag": "0005_kyc_passport_identity_type",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797427200000,
+      "tag": "0006_sandbox_funding_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797513600000,
+      "tag": "0007_sandbox_funding_requests_nullable_account",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797600000000,
+      "tag": "0008_prd_v12_alignment",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797700000000,
+      "tag": "0009_batch1_auth_and_financial_integrity",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797800000000,
+      "tag": "0010_batch2_customer_workflows",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797900000000,
+      "tag": "0011_batch3_notification_deliveries",
+      "breakpoints": true
     }
   ]
 }

@@ -4,7 +4,8 @@ export type AccountStatus =
   | 'pending_verification'
   | 'active'
   | 'restricted'
-  | 'suspended';
+  | 'suspended'
+  | 'closed';
 
 export type OnboardingStep =
   | 'email_verification'
@@ -93,12 +94,17 @@ export type CustomerDestinationType =
 export type SystemDestinationType = 'provider_collection_clearing';
 export type DestinationType = CustomerDestinationType | SystemDestinationType;
 export type TransactionStatus = 'pending' | 'confirmed' | 'failed';
+export type LedgerEntryStatus = TransactionStatus;
 export type WalletStatus = 'active' | 'archived';
 export type BeneficiaryStatus = 'active' | 'paused';
 export type SplitDestinationType = 'wallet' | 'beneficiary';
 export type AllocationMethod = 'fixed' | 'percentage';
-export type SplitRuleStatus = 'active' | 'paused';
-export type AllocationExecutionStatus = 'processing' | 'completed' | 'failed';
+export type SplitRuleStatus = 'draft' | 'active' | 'paused';
+export type AllocationExecutionStatus =
+  | 'processing'
+  | 'completed'
+  | 'partially_completed'
+  | 'failed';
 export type BeneficiaryReservationStatus =
   | 'reserved_pending_payout'
   | 'payout_initiated'
@@ -114,6 +120,14 @@ export type BeneficiaryPayoutStatus =
   | 'rejected'
   | 'reversed';
 
+export interface NotificationPreferencesDTO {
+  salaryArrivalAlerts: boolean;
+  disbursementReceipts: boolean;
+  failedTransferAlerts: boolean;
+  kycStatusUpdates: boolean;
+  monthlySplitSummary: boolean;
+}
+
 export interface ProfileDTO {
   id: string;
   email: string;
@@ -123,6 +137,7 @@ export interface ProfileDTO {
   phoneNumber: string | null;
   emailVerifiedAt: string | null;
   accountStatus: AccountStatus;
+  notificationPreferences?: NotificationPreferencesDTO;
   createdAt: string;
   updatedAt: string;
 }
@@ -331,12 +346,21 @@ export interface LedgerTransactionDTO {
   narration: string | null;
   occurredAt: string;
   createdAt: string;
+  /** Enriched FR-23 detail metadata (null when not applicable; never fabricated) */
+  feeMinor?: number | null;
+  grossAmountMinor?: number | null;
+  sourceAccountLabel?: string | null;
+  splitRuleId?: string | null;
+  splitRuleName?: string | null;
+  allocationExecutionRef?: string | null;
+  inflowReference?: string | null;
 }
 
 export interface WalletDTO {
   id: string;
   name: string;
   category: string;
+  description: string | null;
   targetAmountMinor: number | null;
   accentColor: string;
   balanceMinor: number;
@@ -352,6 +376,30 @@ export interface WalletDetailDTO {
   totalMovedOutMinor: number;
   linkedRules: SplitRuleDTO[];
   transactions: LedgerTransactionDTO[];
+}
+
+export interface WalletWithdrawalResultDTO {
+  wallet: WalletDTO;
+  amountMinor: number;
+  feeMinor?: number;
+  currency: string;
+  journalGroupId: string;
+  reference: string;
+  idempotencyKey?: string;
+  idempotencyStatus?: 'executed' | 'already_executed';
+  newWalletBalanceMinor: number;
+  newSpendableBalanceMinor: number;
+  narration: string;
+  occurredAt: string;
+}
+
+export interface CustomerBankVerificationDTO {
+  bankCode: string;
+  bankName: string;
+  accountNumber: string;
+  accountNumberMasked: string;
+  accountName: string;
+  providerMode: 'Test' | 'Live';
 }
 
 export interface BeneficiaryDTO {
@@ -412,7 +460,36 @@ export type AllocationExecutionKind =
   | 'internal_wallet_allocation'
   | 'planned_external_payout';
 
+export interface SplitRuleExecutionHistoryItemDTO {
+  executionId: string;
+  inflowId: string;
+  inflowProviderRef: string;
+  executedAt: string;
+  triggerType: AllocationTriggerType;
+  executionStatus: AllocationExecutionStatus;
+  outcome: 'allocated' | 'skipped' | 'failed';
+  skipReason: AllocationSkipReason | null;
+  failureReason: string | null;
+  requestedAmountMinor: number;
+  allocatedAmountMinor: number;
+  currency: string;
+  destinationName: string;
+  destinationType: SplitDestinationType;
+}
+
+export interface SplitRuleDetailDTO {
+  rule: SplitRuleDTO;
+  history: SplitRuleExecutionHistoryItemDTO[];
+  pagination: {
+    limit: number;
+    offset: number;
+    total: number;
+    hasMore: boolean;
+  };
+}
+
 export type AllocationSkipReason =
+  | 'RULE_DRAFT'
   | 'RULE_PAUSED'
   | 'INVALID_DESTINATION'
   | 'WALLET_ARCHIVED'
@@ -480,6 +557,12 @@ export interface AllocationPreviewSummaryDTO {
   skippedRulesCount: number;
 }
 
+export type AllocationShortfallPolicy =
+  | 'skip_and_continue'
+  | 'full_rule_atomic_stop';
+
+export type AllocationTriggerType = 'automatic' | 'manual';
+
 export interface AllocationPreviewResponseDTO {
   mode: 'preview_only';
   executed: false;
@@ -488,7 +571,7 @@ export interface AllocationPreviewResponseDTO {
   inputSource: 'explicit_net_inflow' | 'expected_monthly_salary_estimate';
   isEstimate: boolean;
   netInflowMinor: number;
-  shortfallPolicy: 'full_rule_atomic_stop';
+  shortfallPolicy: AllocationShortfallPolicy;
   summary: AllocationPreviewSummaryDTO;
   evaluations: AllocationRuleEvaluationDTO[];
   walletAllocations: PlannedWalletAllocationItemDTO[];
@@ -550,6 +633,7 @@ export interface AllocationExecutionSummaryDTO {
   inflowId: string;
   salaryInflowRef: string;
   status: AllocationExecutionStatus;
+  triggerType: AllocationTriggerType;
   currency: 'NGN';
   inflowNetAmountMinor: number;
   totalAllocatedMinor: number;
@@ -568,11 +652,12 @@ export interface AllocationExecutionResponseDTO {
   executionId: string;
   inflowId: string;
   salaryInflowRef: string;
-  status: 'completed';
+  status: AllocationExecutionStatus;
+  triggerType: AllocationTriggerType;
   idempotencyStatus: 'executed' | 'already_executed';
   currency: 'NGN';
   inflowNetAmountMinor: number;
-  shortfallPolicy: 'full_rule_atomic_stop';
+  shortfallPolicy: AllocationShortfallPolicy;
   walletAllocationsCompleted: ExecutedWalletAllocationItemDTO[];
   beneficiaryReservations: BeneficiaryReservationDTO[];
   skippedRules: AllocationRuleEvaluationDTO[];
@@ -664,14 +749,73 @@ export interface CustomerDashboardSummaryDTO {
   };
 }
 
+export type AnalyticsPeriod = '3m' | '6m' | '12m' | 'custom';
+
+export interface AnalyticsBreakdownItemDTO {
+  id: string;
+  label: string;
+  type: 'wallet' | 'beneficiary' | 'category';
+  category: string;
+  amountMinor: number;
+  transactionCount: number;
+  percentage: number;
+  color: string;
+}
+
 export interface CustomerAnalyticsDTO {
+  period: AnalyticsPeriod;
+  dateFrom: string;
+  dateTo: string;
   totalConfirmedInflowMinor: number;
   totalFundsDistributedMinor: number;
   ruleExecutionSuccessRate: number | null;
   monthlyTargetAttainmentRate: number | null;
   plannedAllocationIsEstimate: boolean;
   cashFlowSeries: CashFlowMonthPointDTO[];
+  /** Estimated future monthly split plan (preview only — NOT historical payouts) */
   partitionSlices: SalaryPartitionSliceDTO[];
+  /** Actual confirmed historical disbursements within the selected date window */
+  historicalDisbursements: {
+    totalMinor: number;
+    transactionCount: number;
+    byWallet: AnalyticsBreakdownItemDTO[];
+    byBeneficiary: AnalyticsBreakdownItemDTO[];
+    byCategory: AnalyticsBreakdownItemDTO[];
+  };
+}
+
+export interface AccountClosureBlockerDTO {
+  code:
+    | 'NON_ZERO_SALARY_BALANCE'
+    | 'NON_ZERO_WALLET_BALANCE'
+    | 'ACTIVE_BENEFICIARY_RESERVATIONS'
+    | 'PENDING_TRANSACTIONS'
+    | 'PENDING_INFLOWS'
+    | 'PENDING_FUNDING_REQUESTS';
+  message: string;
+  amountMinor?: number;
+  count?: number;
+}
+
+export interface AccountClosureCheckDTO {
+  canClose: boolean;
+  blockers: AccountClosureBlockerDTO[];
+  summary: {
+    spendableBalanceMinor: number;
+    totalWalletBalanceMinor: number;
+    reservedBeneficiaryBalanceMinor: number;
+    pendingTransactionsCount: number;
+    pendingInflowsCount: number;
+    activeFundingRequestsCount: number;
+  };
+}
+
+export interface AccountClosureResultDTO {
+  closed: true;
+  closedAt: string;
+  pausedRulesCount: number;
+  revokedSessionsCount: number;
+  ledgerPreserved: true;
 }
 
 export type FinancialEligibilityBlocker =
@@ -751,6 +895,7 @@ export interface AdminCustomerDetailDTO {
   wallets: WalletDTO[];
   beneficiaries: BeneficiaryDTO[];
   kycAuditEvents: KycAuditEventDTO[];
+  allocationExecutions?: AllocationExecutionSummaryDTO[];
   sandboxDepositEnabled?: boolean;
 }
 
@@ -767,7 +912,90 @@ export interface AdminSandboxDepositResultDTO {
   payerName: string;
   simulatedLabel: string;
   confirmedAt: string;
-  splitAutoExecuted: false;
+  splitAutoExecuted: boolean;
+  autoExecution?: AllocationExecutionResponseDTO | null;
+}
+
+export type SandboxFundingRequestStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'credited';
+
+export type SandboxCreditBlocker =
+  | 'sandbox_funding_disabled'
+  | 'email_not_verified'
+  | 'account_not_active'
+  | 'kyc_not_approved'
+  | 'salary_account_not_provisioned'
+  | 'live_account_excluded';
+
+export interface SandboxFundingRequestDTO {
+  id: string;
+  profileId: string;
+  salaryAccountId: string | null;
+  amountMinor: number;
+  currency: string;
+  reason: string;
+  status: SandboxFundingRequestStatus;
+  idempotencyReference: string;
+  rejectionReason: string | null;
+  inflowId: string | null;
+  providerTransactionRef: string | null;
+  simulatedLabel: string;
+  reviewedAt: string | null;
+  approvedAt: string | null;
+  rejectedAt: string | null;
+  creditedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerSandboxFundingRequestsResponseDTO {
+  actorRole?: UserRole;
+  sandboxFundingEnabled: boolean;
+  eligibleToRequest: boolean;
+  ineligibilityReason: string | null;
+  canReceiveSimulatedCredit: boolean;
+  creditBlockers: SandboxCreditBlocker[];
+  creditIneligibilityReason: string | null;
+  migrationRequired: boolean;
+  migrationNotice: string | null;
+  requests: SandboxFundingRequestDTO[];
+}
+
+export interface AdminSandboxFundingRequestDTO extends SandboxFundingRequestDTO {
+  customerName: string;
+  customerEmail: string;
+  salaryAccountNumberMasked: string | null;
+  salaryAccountBankName: string | null;
+  salaryAccountStatus: SalaryAccountStatus;
+  salaryAccountProviderMode: string | null;
+  kycOverallStatus: VerificationStatus;
+  canApproveCredit: boolean;
+  creditBlockers: SandboxCreditBlocker[];
+  creditIneligibilityReason: string | null;
+  reviewedByName: string | null;
+}
+
+export interface AdminFundingRequestsOverviewDTO {
+  sandboxDepositEnabled: boolean;
+  migrationRequired: boolean;
+  migrationNotice: string | null;
+  summary: {
+    pendingCount: number;
+    pendingAmountMinor: number;
+    approvedCount: number;
+    creditedCount: number;
+    creditedAmountMinor: number;
+    rejectedCount: number;
+  };
+  requests: AdminSandboxFundingRequestDTO[];
+}
+
+export interface AdminFundingRequestApproveResultDTO {
+  request: AdminSandboxFundingRequestDTO;
+  deposit: AdminSandboxDepositResultDTO;
 }
 
 export type ReconciliationTriggerSource =
@@ -957,6 +1185,439 @@ export interface AdminPayoutsOverviewDTO {
   };
   reservations: AdminPayoutReservationItemDTO[];
   payouts: AdminBeneficiaryPayoutDTO[];
+}
+
+export type AdminSection =
+  | 'overview'
+  | 'transactions'
+  | 'test-runs'
+  | 'funding-requests'
+  | 'payouts'
+  | 'users'
+  | 'settings';
+
+export type AdminMetricsPeriod = '7d' | '30d' | '90d' | 'all';
+
+export interface AdminOverviewMetricsDTO {
+  period: AdminMetricsPeriod;
+  dateFrom: string | null;
+  dateTo: string;
+  users: {
+    totalCustomers: number;
+    verifiedEmails: number;
+    activeAccounts: number;
+    closedAccounts: number;
+    restrictedOrSuspendedAccounts: number;
+    kycApproved: number;
+    kycPendingOrInReview: number;
+    kycRejected: number;
+    activeSalaryAccounts: number;
+  };
+  destinationsAndRules: {
+    totalWallets: number;
+    activeWallets: number;
+    totalBeneficiaries: number;
+    totalSplitRules: number;
+    activeSplitRules: number;
+    draftSplitRules: number;
+    pausedSplitRules: number;
+  };
+  inflows: {
+    confirmedProviderCount: number;
+    confirmedProviderMinor: number;
+    simulatedSandboxCount: number;
+    simulatedSandboxMinor: number;
+    pendingCount: number;
+    failedOrReversedCount: number;
+    totalConfirmedCount: number;
+    totalConfirmedMinor: number;
+  };
+  executions: {
+    totalCount: number;
+    completedCount: number;
+    partiallyCompletedCount: number;
+    failedCount: number;
+    processingCount: number;
+    totalAllocatedMinor: number;
+    totalWalletAllocatedMinor: number;
+    totalBeneficiaryReservedMinor: number;
+  };
+  payouts: {
+    succeededCount: number;
+    succeededMinor: number;
+    inFlightCount: number;
+    inFlightMinor: number;
+    failedOrRejectedCount: number;
+  };
+  fundingRequests: {
+    pendingCount: number;
+    pendingMinor: number;
+    creditedCount: number;
+    creditedMinor: number;
+    rejectedCount: number;
+  };
+  walletWithdrawals: {
+    count: number;
+    totalMinor: number;
+  };
+  ledger: {
+    confirmedCustomerEntriesCount: number;
+    pendingCustomerEntriesCount: number;
+    failedCustomerEntriesCount: number;
+  };
+}
+
+export type AdminTransactionSourceChannel =
+  | 'provider'
+  | 'sandbox_simulated'
+  | 'internal';
+
+export interface AdminTransactionListItemDTO {
+  id: string;
+  reference: string;
+  profileId: string;
+  customerName: string;
+  customerEmail: string;
+  direction: LedgerDirection;
+  entryType: string;
+  category: string;
+  destinationType: DestinationType;
+  destinationId: string | null;
+  destinationLabel: string;
+  amountMinor: number;
+  currency: string;
+  status: TransactionStatus;
+  sourceChannel: AdminTransactionSourceChannel;
+  inflowId: string | null;
+  allocationExecutionId: string | null;
+  providerReference: string | null;
+  narration: string | null;
+  occurredAt: string;
+  createdAt: string;
+}
+
+export interface AdminTransactionsPageDTO {
+  items: AdminTransactionListItemDTO[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    total: number;
+    totalPages: number;
+  };
+  summary: {
+    totalCount: number;
+    confirmedCount: number;
+    pendingCount: number;
+    failedCount: number;
+    providerCount: number;
+    sandboxSimulatedCount: number;
+    internalCount: number;
+  };
+}
+
+export interface AdminTransactionDetailDTO {
+  readOnly: true;
+  transaction: AdminTransactionListItemDTO;
+  customer: {
+    id: string;
+    fullName: string;
+    email: string;
+    accountStatus: AccountStatus;
+    kycOverallStatus: VerificationStatus;
+    salaryAccountStatus: SalaryAccountStatus;
+    salaryAccountNumberMasked: string | null;
+    salaryAccountBankName: string | null;
+  };
+  journal: {
+    journalGroupId: string;
+    journalType: string;
+    status: string;
+    balanced: boolean;
+    totalDebitsMinor: number;
+    totalCreditsMinor: number;
+    entryCount: number;
+  } | null;
+  inflow: {
+    id: string;
+    providerName: string;
+    providerMode: string | null;
+    providerTransactionRef: string;
+    grossAmountMinor: number | null;
+    providerFeeMinor: number;
+    netAmountMinor: number;
+    status: SalaryInflowStatus;
+    payerName: string | null;
+    payerBankName: string | null;
+    narration: string | null;
+    isSimulated: boolean;
+    confirmedAt: string | null;
+  } | null;
+  allocationExecution: {
+    id: string;
+    status: AllocationExecutionStatus;
+    triggerType: AllocationTriggerType;
+    inflowNetAmountMinor: number;
+    totalAllocatedMinor: number;
+    totalWalletAllocatedMinor: number;
+    totalBeneficiaryReservedMinor: number;
+    spendableRemainderMinor: number;
+    evaluatedRulesCount: number;
+    allocatedRulesCount: number;
+    skippedRulesCount: number;
+    executedAt: string | null;
+  } | null;
+  payout: {
+    id: string;
+    operationReference: string;
+    providerReference: string | null;
+    providerMode: string | null;
+    status: BeneficiaryPayoutStatus;
+    verifiedBankName: string;
+    verifiedAccountNumberMasked: string;
+    verifiedAccountName: string;
+    amountMinor: number;
+    providerFeeMinor: number;
+    failureCode: string | null;
+    failureReason: string | null;
+    initiatedAt: string;
+    completedAt: string | null;
+  } | null;
+  walletWithdrawal: {
+    id: string;
+    walletId: string;
+    reference: string;
+    amountMinor: number;
+    feeMinor: number;
+    narration: string;
+    walletBalanceAfterMinor: number;
+    spendableBalanceAfterMinor: number;
+    occurredAt: string;
+  } | null;
+}
+
+export type AdminTestRunKind =
+  | 'simulated_pay_in'
+  | 'funding_request'
+  | 'sandbox_payout';
+
+export interface AdminTestRunEligibleCustomerDTO {
+  profileId: string;
+  customerName: string;
+  customerEmail: string;
+  salaryAccountNumberMasked: string;
+  salaryAccountBankName: string | null;
+  salaryAccountProviderMode: string | null;
+  activeRulesCount: number;
+  activeRulesPreview: Array<{
+    id: string;
+    priority: number;
+    name: string;
+    destinationType: SplitDestinationType;
+    destinationName: string;
+    allocationMethod: AllocationMethod;
+    allocationValue: number;
+  }>;
+}
+
+export interface AdminTestRunIneligibleSummaryDTO {
+  totalIneligibleCustomers: number;
+  reasons: Array<{
+    code: string;
+    label: string;
+    count: number;
+  }>;
+}
+
+export interface AdminTestRunItemDTO {
+  id: string;
+  kind: AdminTestRunKind;
+  isSandboxActivity: true;
+  label: string;
+  profileId: string;
+  customerName: string;
+  customerEmail: string;
+  reference: string;
+  amountMinor: number;
+  currency: string;
+  status: string;
+  outcomeSummary: string;
+  initiatedByLabel: string;
+  inflowId: string | null;
+  executionId: string | null;
+  executionStatus: AllocationExecutionStatus | null;
+  allocatedRulesCount: number | null;
+  skippedRulesCount: number | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface AdminTestRunDetailDTO {
+  run: AdminTestRunItemDTO;
+  simulatedLabel: string;
+  inflow: {
+    id: string;
+    providerName: string;
+    providerMode: string | null;
+    providerTransactionRef: string;
+    amountMinor: number;
+    currency: string;
+    status: SalaryInflowStatus;
+    payerName: string | null;
+    narration: string | null;
+    confirmedAt: string | null;
+  } | null;
+  execution: {
+    executionId: string;
+    status: AllocationExecutionStatus;
+    triggerType: AllocationTriggerType;
+    inflowNetAmountMinor: number;
+    totalAllocatedMinor: number;
+    totalWalletAllocatedMinor: number;
+    totalBeneficiaryReservedMinor: number;
+    spendableRemainderMinor: number;
+    shortfallTriggered: boolean;
+    evaluatedRulesCount: number;
+    allocatedRulesCount: number;
+    skippedRulesCount: number;
+    executedAt: string | null;
+    evaluations: AllocationRuleEvaluationDTO[];
+  } | null;
+  fundingRequest: {
+    id: string;
+    amountMinor: number;
+    reason: string;
+    status: SandboxFundingRequestStatus;
+    idempotencyReference: string;
+    rejectionReason: string | null;
+    reviewedAt: string | null;
+    creditedAt: string | null;
+  } | null;
+  payout: {
+    id: string;
+    operationReference: string;
+    providerReference: string | null;
+    providerMode: string | null;
+    verifiedBankName: string;
+    verifiedAccountNumberMasked: string;
+    verifiedAccountName: string;
+    amountMinor: number;
+    providerFeeMinor: number;
+    status: BeneficiaryPayoutStatus;
+    failureCode: string | null;
+    failureReason: string | null;
+    initiatedAt: string;
+    completedAt: string | null;
+  } | null;
+}
+
+export interface AdminTestRunsOverviewDTO {
+  sandboxDepositEnabled: boolean;
+  summary: {
+    totalSandboxRuns: number;
+    simulatedPayInsCount: number;
+    simulatedPayInsMinor: number;
+    fundingRequestsCount: number;
+    fundingRequestsCreditedCount: number;
+    sandboxPayoutsCount: number;
+    sandboxPayoutsSucceededCount: number;
+  };
+  eligibleCustomers: AdminTestRunEligibleCustomerDTO[];
+  ineligibleSummary: AdminTestRunIneligibleSummaryDTO;
+  runs: AdminTestRunItemDTO[];
+}
+
+export type NotificationDeliveryStatus = 'sent' | 'failed' | 'skipped_disabled';
+
+export interface NotificationDeliveryDTO {
+  id: string;
+  profileId: string;
+  notificationType: string;
+  reportingPeriod: string | null;
+  idempotencyKey: string;
+  recipientEmail: string;
+  subject: string;
+  status: NotificationDeliveryStatus;
+  attemptCount: number;
+  providerMessageId: string | null;
+  failureReason: string | null;
+  sentAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MonthlySplitSummaryDTO {
+  profileId: string;
+  reportingPeriod: string;
+  periodLabel: string;
+  periodStartUtc: string;
+  periodEndUtc: string;
+  currency: 'NGN';
+  isActualExecutedActivity: true;
+  hasActivity: boolean;
+  monthlySplitSummaryEnabled: boolean;
+  inflows: {
+    completedCount: number;
+    completedTotalMinor: number;
+    providerConfirmedCount: number;
+    providerConfirmedMinor: number;
+    sandboxSimulatedCount: number;
+    sandboxSimulatedMinor: number;
+    pendingCount: number;
+    failedCount: number;
+  };
+  allocations: {
+    executionsCount: number;
+    completedExecutionsCount: number;
+    partiallyCompletedExecutionsCount: number;
+    failedExecutionsCount: number;
+    totalWalletAllocatedMinor: number;
+    totalBeneficiaryReservedMinor: number;
+    unallocatedRemainderMinor: number;
+    byWallet: Array<{
+      walletId: string | null;
+      walletName: string;
+      amountMinor: number;
+      allocationCount: number;
+    }>;
+  };
+  walletWithdrawals: {
+    count: number;
+    totalMinor: number;
+  };
+  beneficiaryPayouts: {
+    reservedCount: number;
+    reservedMinor: number;
+    settledCount: number;
+    settledMinor: number;
+    pendingCount: number;
+    pendingMinor: number;
+    failedCount: number;
+    failedMinor: number;
+  };
+  latestDelivery: NotificationDeliveryDTO | null;
+}
+
+export interface MonthlySummarySendResultDTO {
+  reportingPeriod: string;
+  outcome: 'sent' | 'already_sent' | 'skipped_disabled' | 'failed';
+  summary: MonthlySplitSummaryDTO;
+  delivery: NotificationDeliveryDTO | null;
+  message: string;
+}
+
+export interface AdminMonthlySummaryBatchResultDTO {
+  reportingPeriod: string;
+  eligibleCount: number;
+  sentCount: number;
+  alreadySentCount: number;
+  skippedDisabledCount: number;
+  failedCount: number;
+  results: Array<{
+    profileId: string;
+    customerName: string;
+    outcome: 'sent' | 'already_sent' | 'skipped_disabled' | 'failed';
+    message: string;
+  }>;
 }
 
 export interface ApiErrorResponse {

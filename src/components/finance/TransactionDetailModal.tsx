@@ -4,19 +4,25 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   Printer,
   XCircle,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext.tsx';
+import { financeApi } from '../../lib/api-client.ts';
 import type { LedgerTransactionDTO } from '../../shared/types/domain.ts';
 import {
   formatDateTime,
   formatNgnFromMinor,
 } from '../../shared/utilities/format.ts';
+import { downloadTransactionReceiptPdf } from '../../shared/utilities/pdf-export.ts';
 import { Button, ModalWaveHeader } from '../ui/primitives.tsx';
 
 /**
- * Figma P34: Transaction Details Modal with soft wave header,
- * copyable settlement reference, and print receipt action.
+ * Transaction Details Modal (FR-23):
+ * Hydrates enriched metadata from GET /api/v1/transactions/:id (source account,
+ * fee breakdown, split rule, allocation execution ref, provider ref) and passes
+ * real persisted values to the PDF receipt generator. Never fabricates missing fields.
  */
 export function TransactionDetailModal({
   transaction,
@@ -25,41 +31,75 @@ export function TransactionDetailModal({
   transaction: LedgerTransactionDTO | null;
   onClose: () => void;
 }) {
+  const { authContext } = useAuth();
   const [copiedRef, setCopiedRef] = React.useState(false);
+  const [enrichedTx, setEnrichedTx] =
+    React.useState<LedgerTransactionDTO | null>(transaction);
+  const [loadingDetail, setLoadingDetail] = React.useState(false);
 
-  if (!transaction) return null;
+  React.useEffect(() => {
+    setEnrichedTx(transaction);
+    if (!transaction) return;
+
+    let mounted = true;
+    setLoadingDetail(true);
+    financeApi
+      .getTransaction(transaction.id)
+      .then((res) => {
+        if (mounted && res.data) {
+          setEnrichedTx(res.data);
+        }
+      })
+      .catch(() => {
+        // Keep base transaction data if enriched lookup fails
+      })
+      .finally(() => {
+        if (mounted) setLoadingDetail(false);
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [transaction]);
+
+  if (!transaction || !enrichedTx) return null;
+
+  const activeTx = enrichedTx;
+  const ownerName = authContext
+    ? `${authContext.profile.firstName} ${authContext.profile.lastName}`.trim()
+    : undefined;
 
   const StatusIcon =
-    transaction.status === 'confirmed'
+    activeTx.status === 'confirmed'
       ? CheckCircle2
-      : transaction.status === 'failed'
+      : activeTx.status === 'failed'
         ? XCircle
         : Clock;
 
   const statusClasses =
-    transaction.status === 'confirmed'
+    activeTx.status === 'confirmed'
       ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
-      : transaction.status === 'failed'
+      : activeTx.status === 'failed'
         ? 'bg-red-50 dark:bg-red-950/55 text-red-700 dark:text-red-300 border-red-200 dark:border-red-800/70'
         : 'bg-amber-50 dark:bg-amber-950/55 text-amber-700 dark:text-amber-200 border-amber-200 dark:border-amber-800/70';
 
   const isBeneficiaryReserve =
-    transaction.destinationType === 'beneficiary_reserve' ||
-    transaction.entryType === 'beneficiary_reservation';
+    activeTx.destinationType === 'beneficiary_reserve' ||
+    activeTx.entryType === 'beneficiary_reservation';
 
   const amountHeading = isBeneficiaryReserve
     ? 'Reserved for Pending Beneficiary Payout'
-    : transaction.direction === 'credit'
+    : activeTx.direction === 'credit'
       ? 'Total Confirmed Credit'
       : 'Total Internal Allocation Debit';
 
   const statusLabel = isBeneficiaryReserve
     ? 'Reserved · Pending Payout'
-    : transaction.status;
+    : activeTx.status;
 
   const handleCopyRef = async () => {
     try {
-      await navigator.clipboard.writeText(transaction.reference);
+      await navigator.clipboard.writeText(activeTx.reference);
       setCopiedRef(true);
       setTimeout(() => setCopiedRef(false), 1800);
     } catch {
@@ -73,7 +113,7 @@ export function TransactionDetailModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl"
+        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#22344D] bg-white dark:bg-[#0F1A2B] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -91,9 +131,9 @@ export function TransactionDetailModal({
               {amountHeading}
             </p>
             <p className="mt-1.5 font-display text-3xl font-bold text-slate-900 dark:text-white tabular-nums">
-              {formatNgnFromMinor(transaction.amountMinor, {
+              {formatNgnFromMinor(activeTx.amountMinor, {
                 showSign: true,
-                direction: transaction.direction,
+                direction: activeTx.direction,
               })}
             </p>
             <span
@@ -115,37 +155,92 @@ export function TransactionDetailModal({
           </div>
 
           <dl className="mt-5 divide-y divide-slate-100 dark:divide-[#1E304A] text-sm">
-            <div className="flex items-center justify-between py-3 gap-4">
-              <dt className="text-slate-500 dark:text-slate-400">Recipient / Destination</dt>
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">Source Account</dt>
+              <dd className="font-medium text-slate-900 dark:text-white text-right">
+                {activeTx.sourceAccountLabel ??
+                  (loadingDetail ? 'Loading...' : 'Unavailable')}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">
+                Recipient / Destination
+              </dt>
               <dd className="font-semibold text-slate-900 dark:text-white text-right">
-                {transaction.destinationLabel}
+                {activeTx.destinationLabel}
               </dd>
             </div>
-            <div className="flex items-center justify-between py-3 gap-4">
-              <dt className="text-slate-500 dark:text-slate-400">Destination Type</dt>
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">
+                Destination Type
+              </dt>
               <dd className="font-medium text-slate-800 dark:text-slate-200 capitalize text-right">
-                {transaction.destinationType === 'beneficiary_reserve'
+                {activeTx.destinationType === 'beneficiary_reserve'
                   ? 'Beneficiary Reserve (Pending Payout)'
-                  : transaction.destinationType.replace(/_/g, ' ')}
+                  : activeTx.destinationType.replace(/_/g, ' ')}
               </dd>
             </div>
-            <div className="flex items-center justify-between py-3 gap-4">
+            <div className="flex items-center justify-between py-2.5 gap-4">
               <dt className="text-slate-500 dark:text-slate-400">Category</dt>
               <dd className="font-medium text-slate-800 dark:text-slate-200">
-                {transaction.category}
+                {activeTx.category}
               </dd>
             </div>
-            <div className="flex items-center justify-between py-3 gap-4">
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">Fee Breakdown</dt>
+              <dd className="font-mono text-xs text-slate-800 dark:text-slate-200 tabular-nums">
+                {typeof activeTx.feeMinor === 'number'
+                  ? formatNgnFromMinor(activeTx.feeMinor)
+                  : 'Not applicable'}
+              </dd>
+            </div>
+            {typeof activeTx.grossAmountMinor === 'number' && (
+              <div className="flex items-center justify-between py-2.5 gap-4">
+                <dt className="text-slate-500 dark:text-slate-400">Gross Amount</dt>
+                <dd className="font-mono text-xs text-slate-800 dark:text-slate-200 tabular-nums">
+                  {formatNgnFromMinor(activeTx.grossAmountMinor)}
+                </dd>
+              </div>
+            )}
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">
+                Associated Split Rule
+              </dt>
+              <dd className="font-medium text-slate-800 dark:text-slate-200 text-right">
+                {activeTx.splitRuleName ?? 'Not applicable'}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                Allocation Execution Ref
+              </dt>
+              <dd className="font-mono text-xs text-slate-800 dark:text-slate-200 text-right truncate">
+                {activeTx.allocationExecutionRef ?? 'Not applicable'}
+              </dd>
+            </div>
+            {activeTx.inflowReference && (
+              <div className="flex items-center justify-between py-2.5 gap-4">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                  Salary Inflow Ref
+                </dt>
+                <dd className="font-mono text-xs text-slate-800 dark:text-slate-200 text-right truncate">
+                  {activeTx.inflowReference}
+                </dd>
+              </div>
+            )}
+            <div className="flex items-center justify-between py-2.5 gap-4">
               <dt className="text-slate-500 dark:text-slate-400">Timestamp</dt>
               <dd className="font-mono text-xs text-slate-800 dark:text-slate-200 tabular-nums">
-                {formatDateTime(transaction.occurredAt)}
+                {formatDateTime(activeTx.occurredAt)}
               </dd>
             </div>
-            <div className="flex items-center justify-between py-3 gap-4">
-              <dt className="text-slate-500 dark:text-slate-400 shrink-0">Settlement Reference</dt>
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                Transaction Reference
+              </dt>
               <dd className="flex items-center justify-end gap-1.5 min-w-0">
                 <span className="font-mono text-xs text-slate-800 dark:text-slate-200 truncate">
-                  {transaction.reference}
+                  {activeTx.reference}
                 </span>
                 <button
                   type="button"
@@ -162,26 +257,47 @@ export function TransactionDetailModal({
                 </button>
               </dd>
             </div>
-            {transaction.narration && (
-              <div className="flex items-start justify-between py-3 gap-4">
-                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Narration</dt>
-                <dd className="text-xs text-slate-700 dark:text-slate-300 text-right">
-                  {transaction.narration}
-                </dd>
-              </div>
-            )}
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                Provider Reference
+              </dt>
+              <dd className="font-mono text-xs text-slate-800 dark:text-slate-200 text-right truncate">
+                {activeTx.providerReference ?? 'Not applicable'}
+              </dd>
+            </div>
+            <div className="flex items-start justify-between py-2.5 gap-4">
+              <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                Narration
+              </dt>
+              <dd className="text-xs text-slate-700 dark:text-slate-300 text-right">
+                {activeTx.narration || 'Not applicable'}
+              </dd>
+            </div>
           </dl>
 
-          <div className="mt-6 flex items-center justify-between gap-2 border-t border-slate-100 dark:border-[#1E304A] pt-4">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => window.print()}
-            >
-              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Print Receipt</span>
-            </Button>
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 dark:border-[#1E304A] pt-4">
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  downloadTransactionReceiptPdf(activeTx, ownerName)
+                }
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Download PDF</span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => window.print()}
+              >
+                <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Print</span>
+              </Button>
+            </div>
             <Button type="button" size="sm" onClick={onClose}>
               Done
             </Button>

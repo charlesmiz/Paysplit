@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   withActorDbContext,
   withSystemAuthDbContext,
@@ -22,6 +22,14 @@ import {
   type AllocationExecutionSnapshotRecord,
   type AllocationExecutionWalletItemSnapshotRecord,
 } from '../../db/schema.ts';
+import {
+  ALLOCATION_EXECUTION_CORE_COLUMNS,
+  hasAllocationTriggerTypeColumn,
+  PROFILE_CORE_COLUMNS,
+  readNotificationPreferencesInTx,
+  syncAllocationTriggerTypeColumnInTx,
+  type AllocationExecutionCoreRow,
+} from '../../db/schema-capabilities.ts';
 import { evaluateFinancialEligibility } from '../../lib/security/access-control.ts';
 import { maskIdentityNumber } from '../../lib/security/redaction.ts';
 import type {
@@ -30,23 +38,30 @@ import type {
   AllocationExecutionSummaryDTO,
   AllocationPreviewResponseDTO,
   AllocationRuleEvaluationDTO,
+  AllocationShortfallPolicy,
   AllocationSkipReason,
+  AllocationTriggerType,
   BeneficiaryReservationDTO,
   ExecuteSplitInflowCandidateDTO,
   FinancialEligibilityBlocker,
   UserRole,
 } from '../../shared/types/domain.ts';
 import { parseNairaToMinorSafe } from '../../shared/utilities/money.ts';
+import { sendTransactionalNotificationEmailSafe } from '../auth/email.adapter.ts';
 import {
   computeAccountScopedBalancesInTx,
   postDoubleEntryJournal,
   type AccountScopedBalances,
   type LedgerJournalLegInput,
 } from '../finance/ledger.service.ts';
-import { getAuthenticatedContextByProfileId } from '../users/users.service.ts';
+import {
+  getAuthenticatedContextByProfileId,
+  normalizeNotificationPreferences,
+} from '../users/users.service.ts';
 import {
   AllocationEngineError,
   calculateSalaryAllocation,
+  determineAllocationExecutionStatus,
   SHORTFALL_POLICY,
   SUPPORTED_ALLOCATION_CURRENCY,
   type AllocationBeneficiaryTarget,
@@ -76,6 +91,7 @@ export interface AllocationPreviewInput {
 export interface ExecuteSalaryAllocationInput {
   inflowId?: string;
   providerTransactionRef?: string;
+  triggerType?: AllocationTriggerType;
 }
 
 export interface ExecuteSalaryAllocationInternalOptions {
@@ -226,6 +242,7 @@ export async function previewSalaryAllocationForCustomer(
   const calculation = calculateSalaryAllocation({
     netInflowMinor,
     currency: input.currency ?? SUPPORTED_ALLOCATION_CURRENCY,
+    includeDraftRules: true,
     rules: ruleRows.map((r) => ({
       id: r.id,
       name: r.name,
@@ -292,13 +309,16 @@ export function mapBeneficiaryReservationRow(
 }
 
 export function mapExecutionSummaryRow(
-  row: typeof allocationExecutions.$inferSelect,
+  row: AllocationExecutionCoreRow,
 ): AllocationExecutionSummaryDTO {
   return {
     executionId: row.id,
     inflowId: row.inflowId,
     salaryInflowRef: row.inflowProviderRef,
     status: row.status,
+    triggerType: (row.snapshotJson?.triggerType === 'automatic'
+      ? 'automatic'
+      : 'manual') as AllocationTriggerType,
     currency: SUPPORTED_ALLOCATION_CURRENCY,
     inflowNetAmountMinor: Number(row.inflowNetAmountMinor),
     totalAllocatedMinor: Number(row.totalAllocatedMinor),
@@ -315,7 +335,7 @@ export function mapExecutionSummaryRow(
 }
 
 function buildExecutionResponseFromPersisted(params: {
-  execution: typeof allocationExecutions.$inferSelect;
+  execution: AllocationExecutionCoreRow;
   reservationRows: Array<typeof beneficiaryReservations.$inferSelect>;
   balances: AccountScopedBalances;
   idempotencyStatus: 'executed' | 'already_executed';
@@ -364,15 +384,23 @@ function buildExecutionResponseFromPersisted(params: {
     };
   });
 
+  const persistedPolicy: AllocationShortfallPolicy =
+    execution.shortfallPolicy === 'full_rule_atomic_stop'
+      ? 'full_rule_atomic_stop'
+      : SHORTFALL_POLICY;
+
   return {
     executionId: execution.id,
     inflowId: execution.inflowId,
     salaryInflowRef: execution.inflowProviderRef,
-    status: 'completed',
+    status: execution.status,
+    triggerType: (snapshot?.triggerType === 'automatic'
+      ? 'automatic'
+      : 'manual') as AllocationTriggerType,
     idempotencyStatus,
     currency: SUPPORTED_ALLOCATION_CURRENCY,
     inflowNetAmountMinor: Number(execution.inflowNetAmountMinor),
-    shortfallPolicy: SHORTFALL_POLICY,
+    shortfallPolicy: persistedPolicy,
     walletAllocationsCompleted: snapshot.walletAllocations ?? [],
     beneficiaryReservations: beneficiaryReservationsDto,
     skippedRules,
@@ -458,7 +486,18 @@ export async function executeSalaryAllocationForCustomer(
     );
   }
 
-  return withSystemAuthDbContext(async (tx) => {
+  const triggerType: AllocationTriggerType =
+    input.triggerType === 'automatic' ? 'automatic' : 'manual';
+
+  const notifyRef: {
+    current: {
+      email: string;
+      firstName: string;
+      enabled: boolean;
+    } | null;
+  } = { current: null };
+
+  const result = await withSystemAuthDbContext(async (tx) => {
     // 1. Lock the customer's salary collection account first to serialize all
     //    balance-affecting allocation executions for this profile without deadlocks.
     const [salaryAccount] = await tx
@@ -469,7 +508,7 @@ export async function executeSalaryAllocationForCustomer(
       .limit(1);
 
     const [profileRow] = await tx
-      .select()
+      .select(PROFILE_CORE_COLUMNS)
       .from(profiles)
       .where(eq(profiles.id, actor.profileId))
       .limit(1);
@@ -555,14 +594,19 @@ export async function executeSalaryAllocationForCustomer(
 
     // 4. Idempotency check (already serialized by FOR UPDATE locks on salary_collection_accounts + salary_inflows).
     // Note: Do NOT attach FOR UPDATE here because PostgreSQL applies the UPDATE RLS policy
-    // (`status <> 'completed'`) to SELECT ... FOR UPDATE, which would filter out completed immutable rows.
+    // (`status::text NOT IN ('completed', 'partially_completed')`) to SELECT ... FOR UPDATE,
+    // which would filter out finalized immutable rows.
     const [existingExecution] = await tx
-      .select()
+      .select(ALLOCATION_EXECUTION_CORE_COLUMNS)
       .from(allocationExecutions)
       .where(eq(allocationExecutions.inflowId, inflow.id))
       .limit(1);
 
-    if (existingExecution && existingExecution.status === 'completed') {
+    if (
+      existingExecution &&
+      (existingExecution.status === 'completed' ||
+        existingExecution.status === 'partially_completed')
+    ) {
       const existingReservations = await tx
         .select()
         .from(beneficiaryReservations)
@@ -747,6 +791,7 @@ export async function executeSalaryAllocationForCustomer(
       currency: SUPPORTED_ALLOCATION_CURRENCY,
       inflowNetAmountMinor: netInflowMinor,
       shortfallPolicy: SHORTFALL_POLICY,
+      triggerType,
       calculatedAt: now.toISOString(),
       rulesSnapshot,
       evaluations: calculation.evaluations,
@@ -794,37 +839,101 @@ export async function executeSalaryAllocationForCustomer(
         })
         .where(eq(allocationExecutions.id, executionId));
     } else {
-      await tx.insert(allocationExecutions).values({
-        id: executionId,
-        profileId: actor.profileId,
-        salaryAccountId: salaryAccount.id,
-        inflowId: inflow.id,
-        inflowProviderRef: inflow.providerTransactionRef,
-        status: 'processing',
-        currency: SUPPORTED_ALLOCATION_CURRENCY,
-        inflowNetAmountMinor: netInflowMinor,
-        totalRequestedMinor: calculation.summary.totalRequestedCommitmentsMinor,
-        totalAllocatedMinor: calculation.summary.totalAllocatedMinor,
-        totalWalletAllocatedMinor:
-          calculation.summary.totalAllocatedToWalletsMinor,
-        totalBeneficiaryReservedMinor:
-          calculation.summary.totalPlannedForBeneficiariesMinor,
-        unallocatedRemainderMinor:
-          calculation.summary.unallocatedRemainderMinor,
-        shortfallPolicy: SHORTFALL_POLICY,
-        shortfallTriggered: calculation.summary.shortfallTriggered,
-        shortfallRuleId: calculation.summary.shortfallRuleId,
-        shortfallAmountMinor: calculation.summary.shortfallAmountMinor,
-        evaluatedRulesCount: calculation.summary.evaluatedRulesCount,
-        allocatedRulesCount: calculation.summary.allocatedRulesCount,
-        skippedRulesCount: calculation.summary.skippedRulesCount,
-        attemptCount: 1,
-        snapshotJson: initialSnapshot,
-        initiatedByProfileId: actor.profileId,
-        createdAt: now,
-        updatedAt: now,
-      });
+      const supportsTriggerType = await hasAllocationTriggerTypeColumn(tx);
+      if (supportsTriggerType) {
+        await tx.insert(allocationExecutions).values({
+          id: executionId,
+          profileId: actor.profileId,
+          salaryAccountId: salaryAccount.id,
+          inflowId: inflow.id,
+          inflowProviderRef: inflow.providerTransactionRef,
+          status: 'processing',
+          triggerType,
+          currency: SUPPORTED_ALLOCATION_CURRENCY,
+          inflowNetAmountMinor: netInflowMinor,
+          totalRequestedMinor:
+            calculation.summary.totalRequestedCommitmentsMinor,
+          totalAllocatedMinor: calculation.summary.totalAllocatedMinor,
+          totalWalletAllocatedMinor:
+            calculation.summary.totalAllocatedToWalletsMinor,
+          totalBeneficiaryReservedMinor:
+            calculation.summary.totalPlannedForBeneficiariesMinor,
+          unallocatedRemainderMinor:
+            calculation.summary.unallocatedRemainderMinor,
+          shortfallPolicy: SHORTFALL_POLICY,
+          shortfallTriggered: calculation.summary.shortfallTriggered,
+          shortfallRuleId: calculation.summary.shortfallRuleId,
+          shortfallAmountMinor: calculation.summary.shortfallAmountMinor,
+          evaluatedRulesCount: calculation.summary.evaluatedRulesCount,
+          allocatedRulesCount: calculation.summary.allocatedRulesCount,
+          skippedRulesCount: calculation.summary.skippedRulesCount,
+          attemptCount: 1,
+          snapshotJson: initialSnapshot,
+          initiatedByProfileId: actor.profileId,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } else {
+        const serializedSnapshot = JSON.stringify(initialSnapshot);
+        await tx.execute(sql`
+          INSERT INTO public.allocation_executions (
+            id,
+            profile_id,
+            salary_account_id,
+            inflow_id,
+            inflow_provider_ref,
+            status,
+            currency,
+            inflow_net_amount_minor,
+            total_requested_minor,
+            total_allocated_minor,
+            total_wallet_allocated_minor,
+            total_beneficiary_reserved_minor,
+            unallocated_remainder_minor,
+            shortfall_policy,
+            shortfall_triggered,
+            shortfall_rule_id,
+            shortfall_amount_minor,
+            evaluated_rules_count,
+            allocated_rules_count,
+            skipped_rules_count,
+            attempt_count,
+            snapshot_json,
+            initiated_by_profile_id,
+            created_at,
+            updated_at
+          ) VALUES (
+            ${executionId}::uuid,
+            ${actor.profileId}::uuid,
+            ${salaryAccount.id}::uuid,
+            ${inflow.id}::uuid,
+            ${inflow.providerTransactionRef},
+            'processing'::allocation_execution_status,
+            ${SUPPORTED_ALLOCATION_CURRENCY},
+            ${netInflowMinor},
+            ${calculation.summary.totalRequestedCommitmentsMinor},
+            ${calculation.summary.totalAllocatedMinor},
+            ${calculation.summary.totalAllocatedToWalletsMinor},
+            ${calculation.summary.totalPlannedForBeneficiariesMinor},
+            ${calculation.summary.unallocatedRemainderMinor},
+            ${SHORTFALL_POLICY},
+            ${calculation.summary.shortfallTriggered},
+            ${calculation.summary.shortfallRuleId ? sql`${calculation.summary.shortfallRuleId}::uuid` : sql`NULL`},
+            ${calculation.summary.shortfallAmountMinor},
+            ${calculation.summary.evaluatedRulesCount},
+            ${calculation.summary.allocatedRulesCount},
+            ${calculation.summary.skippedRulesCount},
+            1,
+            ${serializedSnapshot}::jsonb,
+            ${actor.profileId}::uuid,
+            ${now},
+            ${now}
+          )
+        `);
+      }
     }
+
+    await syncAllocationTriggerTypeColumnInTx(tx, executionId, triggerType);
 
     // 9. Build balanced double-entry journal legs for wallet allocations & beneficiary reservations
     const legs: LedgerJournalLegInput[] = [];
@@ -1024,11 +1133,21 @@ export async function executeSalaryAllocationForCustomer(
       },
     };
 
+    const finalStatus = determineAllocationExecutionStatus(
+      calculation.evaluations,
+    );
+
     const [completedExecution] = await tx
       .update(allocationExecutions)
       .set({
         journalGroupId,
-        status: 'completed',
+        status: finalStatus,
+        failureCode:
+          finalStatus === 'failed' ? 'NO_APPLICABLE_RULES_ALLOCATED' : null,
+        failureReason:
+          finalStatus === 'failed'
+            ? 'No applicable active split rules could be funded or routed for this inflow.'
+            : null,
         totalRequestedMinor: calculation.summary.totalRequestedCommitmentsMinor,
         totalAllocatedMinor: calculation.summary.totalAllocatedMinor,
         totalWalletAllocatedMinor:
@@ -1048,7 +1167,7 @@ export async function executeSalaryAllocationForCustomer(
         updatedAt: now,
       })
       .where(eq(allocationExecutions.id, executionId))
-      .returning();
+      .returning(ALLOCATION_EXECUTION_CORE_COLUMNS);
 
     // Internal rollback test hook (strictly unavailable over HTTP)
     if (options?._onBeforeCommitForTest) {
@@ -1061,6 +1180,15 @@ export async function executeSalaryAllocationForCustomer(
       actor.profileId,
     );
 
+    const notifPrefs = normalizeNotificationPreferences(
+      await readNotificationPreferencesInTx(tx, actor.profileId),
+    );
+    notifyRef.current = {
+      email: profileRow.email,
+      firstName: profileRow.firstName,
+      enabled: notifPrefs.disbursementReceipts !== false,
+    };
+
     return buildExecutionResponseFromPersisted({
       execution: completedExecution,
       reservationRows: insertedReservations,
@@ -1068,6 +1196,84 @@ export async function executeSalaryAllocationForCustomer(
       idempotencyStatus: 'executed',
     });
   });
+
+  const target = notifyRef.current;
+  if (result.idempotencyStatus === 'executed' && target && target.enabled) {
+    const modeWord =
+      result.triggerType === 'automatic' ? 'automatic' : 'manual';
+    const headline =
+      result.status === 'partially_completed'
+        ? `Your ${modeWord} salary split allocation partially completed — some rules were skipped.`
+        : result.status === 'failed'
+          ? `Your ${modeWord} salary split allocation could not allocate any active rules.`
+          : `Your ${modeWord} salary split allocation has completed.`;
+
+    void sendTransactionalNotificationEmailSafe({
+      to: target.email,
+      firstName: target.firstName,
+      kind: 'disbursement_receipt',
+      subject: `PaySplit Allocation Receipt (${result.salaryInflowRef})`,
+      headline,
+      amountMinor: result.summary.totalAllocatedMinor,
+      reference: result.executionId,
+      bodyLines: [
+        `Inflow Reference: ${result.salaryInflowRef}`,
+        `Execution Status: ${result.status.replace('_', ' ')}`,
+        `Rules Allocated: ${result.summary.allocatedRulesCount} | Skipped: ${result.summary.skippedRulesCount}`,
+        `Wallets Funded: NGN ${(result.summary.totalAllocatedToWalletsMinor / 100).toLocaleString('en-NG', { minimumFractionDigits: 2 })}`,
+        `Beneficiaries Reserved: NGN ${(result.summary.totalReservedForBeneficiariesMinor / 100).toLocaleString('en-NG', { minimumFractionDigits: 2 })}`,
+        `Spendable Remainder: NGN ${(result.spendableRemainderMinor / 100).toLocaleString('en-NG', { minimumFractionDigits: 2 })}`,
+      ],
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Automatic split execution hook invoked immediately after a genuinely confirmed
+ * salary inflow is committed (PRD v1.2 FR-18 & FR-32).
+ *
+ * - Runs ONLY when the customer has at least one active split rule.
+ * - Reuses `executeSalaryAllocationForCustomer` with `triggerType: 'automatic'`,
+ *   inheriting full row locking, eligibility checks, idempotency, and double-entry integrity.
+ * - Never throws or rolls back the already-committed salary inflow if the customer
+ *   has no active rules or is not yet eligible.
+ */
+export async function tryAutoExecuteSalaryAllocationForInflow(
+  profileId: string,
+  inflowId: string,
+): Promise<AllocationExecutionResponseDTO | null> {
+  try {
+    const hasActiveRules = await withSystemAuthDbContext(async (tx) => {
+      const [row] = await tx
+        .select({ id: splitRules.id })
+        .from(splitRules)
+        .where(
+          and(
+            eq(splitRules.profileId, profileId),
+            eq(splitRules.status, 'active'),
+          ),
+        )
+        .limit(1);
+      return Boolean(row);
+    });
+
+    if (!hasActiveRules) {
+      return null;
+    }
+
+    return await executeSalaryAllocationForCustomer(
+      { profileId, role: 'customer' },
+      { inflowId, triggerType: 'automatic' },
+    );
+  } catch (err) {
+    console.warn(
+      '[PaySplit Auto-Allocation] Skipped automatic split execution for inflow:',
+      err instanceof Error ? err.message : 'Unknown error',
+    );
+    return null;
+  }
 }
 
 // ============================================================================
@@ -1088,7 +1294,7 @@ export async function listAllocationExecutionsOverviewForCustomer(
           .orderBy(desc(salaryInflows.createdAt))
           .limit(25),
         tx
-          .select()
+          .select(ALLOCATION_EXECUTION_CORE_COLUMNS)
           .from(allocationExecutions)
           .where(eq(allocationExecutions.profileId, actor.profileId))
           .orderBy(desc(allocationExecutions.createdAt))
@@ -1153,7 +1359,7 @@ export async function getAllocationExecutionDetailForCustomer(
 ): Promise<AllocationExecutionResponseDTO> {
   return withActorDbContext(actor, async (tx) => {
     const [execution] = await tx
-      .select()
+      .select(ALLOCATION_EXECUTION_CORE_COLUMNS)
       .from(allocationExecutions)
       .where(
         and(
@@ -1163,7 +1369,12 @@ export async function getAllocationExecutionDetailForCustomer(
       )
       .limit(1);
 
-    if (!execution || execution.status !== 'completed') {
+    if (
+      !execution ||
+      (execution.status !== 'completed' &&
+        execution.status !== 'partially_completed' &&
+        execution.status !== 'failed')
+    ) {
       throw new AllocationExecutionError(
         'Allocation execution record not found.',
         404,

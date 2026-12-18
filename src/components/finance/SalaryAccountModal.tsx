@@ -328,27 +328,34 @@ export function SalaryAccountModal({
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   Provisioned: {formatDateTime(account.provisionedAt)}
                 </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    isLoading={refreshing}
-                    loadingLabel="Syncing..."
-                    onClick={() => void handleRefresh()}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Sync Status</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    isLoading={reconciling}
-                    loadingLabel="Checking..."
-                    onClick={() => void handleCheckDeposits()}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Check for Deposits</span>
-                  </Button>
-                </div>
+                {account.providerName === 'sandbox_internal' ? (
+                  <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                    Internal Sandbox Account · Credited via approved sandbox
+                    funding requests or admin simulated pay-in.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      isLoading={refreshing}
+                      loadingLabel="Syncing..."
+                      onClick={() => void handleRefresh()}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Sync Status</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      isLoading={reconciling}
+                      loadingLabel="Checking..."
+                      onClick={() => void handleCheckDeposits()}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Check for Deposits</span>
+                    </Button>
+                  </div>
+                )}
               </div>
             </div>
           ) : (

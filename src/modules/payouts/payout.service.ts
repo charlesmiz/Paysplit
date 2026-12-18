@@ -13,6 +13,7 @@ import {
   profiles,
 } from '../../db/schema.ts';
 import { validateStrongHmacSecret } from '../../lib/security/app-mode.ts';
+import { consumeDbRateLimit } from '../../lib/security/rate-limit.ts';
 import {
   maskIdentityNumber,
   redactSensitiveText,
@@ -22,6 +23,7 @@ import type {
   AdminPayoutReservationItemDTO,
   AdminPayoutsOverviewDTO,
   BeneficiaryBankVerificationDTO,
+  CustomerBankVerificationDTO,
   PayoutBankOptionDTO,
   UserRole,
 } from '../../shared/types/domain.ts';
@@ -29,12 +31,36 @@ import {
   computeAccountScopedBalancesInTx,
   postDoubleEntryJournal,
 } from '../finance/ledger.service.ts';
+import { notifyCustomerByProfileId } from '../users/users.service.ts';
 import {
   PayoutProviderError,
   type NormalizedTransferWebhookEvent,
   type ProviderTransferResult,
 } from './payout-provider.interface.ts';
 import { getExternalPayoutProvider } from './payout-provider.registry.ts';
+
+const FALLBACK_NIGERIAN_BANKS: PayoutBankOptionDTO[] = [
+  { code: '044', name: 'Access Bank', logoUrl: null },
+  { code: '050', name: 'Ecobank Nigeria', logoUrl: null },
+  { code: '070', name: 'Fidelity Bank', logoUrl: null },
+  { code: '011', name: 'First Bank of Nigeria', logoUrl: null },
+  { code: '214', name: 'First City Monument Bank (FCMB)', logoUrl: null },
+  { code: '058', name: 'Guaranty Trust Bank (GTBank)', logoUrl: null },
+  { code: '301', name: 'Jaiz Bank', logoUrl: null },
+  { code: '082', name: 'Keystone Bank', logoUrl: null },
+  { code: '50211', name: 'Kuda Bank', logoUrl: null },
+  { code: '50515', name: 'Moniepoint MFB', logoUrl: null },
+  { code: '999992', name: 'OPay', logoUrl: null },
+  { code: '999991', name: 'PalmPay', logoUrl: null },
+  { code: '076', name: 'Polaris Bank', logoUrl: null },
+  { code: '101', name: 'Providus Bank', logoUrl: null },
+  { code: '221', name: 'Stanbic IBTC Bank', logoUrl: null },
+  { code: '232', name: 'Sterling Bank', logoUrl: null },
+  { code: '032', name: 'Union Bank of Nigeria', logoUrl: null },
+  { code: '033', name: 'United Bank for Africa (UBA)', logoUrl: null },
+  { code: '035', name: 'Wema Bank', logoUrl: null },
+  { code: '057', name: 'Zenith Bank', logoUrl: null },
+];
 
 type AdminActor = { profileId: string; role: UserRole };
 
@@ -322,6 +348,121 @@ export async function listPayoutBanksForAdmin(
   }
 }
 
+/**
+ * PRD v1.2 FR-12: Bank directory for authenticated customers adding beneficiaries.
+ * Uses HePaid live/sandbox directory when configured, falling back gracefully to standard
+ * Nigerian commercial & digital banks when provider keys are not configured.
+ */
+export async function listBanksForCustomer(actor: {
+  profileId: string;
+  role: UserRole;
+}): Promise<{
+  banks: PayoutBankOptionDTO[];
+  providerConfigured: boolean;
+  providerName: string;
+}> {
+  if (!actor.profileId) {
+    throw new PayoutServiceError('Authentication required.', 401, 'UNAUTHORIZED');
+  }
+  const provider = getExternalPayoutProvider();
+  if (!provider.isConfigured()) {
+    return {
+      banks: FALLBACK_NIGERIAN_BANKS,
+      providerConfigured: false,
+      providerName: provider.providerName,
+    };
+  }
+  try {
+    const banks = await provider.listBanks('NGN');
+    return {
+      banks: banks.length > 0 ? banks : FALLBACK_NIGERIAN_BANKS,
+      providerConfigured: true,
+      providerName: provider.providerName,
+    };
+  } catch {
+    return {
+      banks: FALLBACK_NIGERIAN_BANKS,
+      providerConfigured: false,
+      providerName: provider.providerName,
+    };
+  }
+}
+
+/**
+ * PRD v1.2 FR-12: Customer-facing beneficiary bank account name lookup (NUBAN resolution).
+ * Rate-limited per customer; returns structured 503 when HePaid is unconfigured so the UI
+ * can fall back to manual account-name entry cleanly.
+ */
+export async function verifyCustomerBeneficiaryBankAccount(
+  actor: { profileId: string; role: UserRole },
+  input: { bankCode: string; accountNumber: string; bankName?: string },
+): Promise<CustomerBankVerificationDTO> {
+  const rate = await consumeDbRateLimit(
+    `customer-bank-verify:${actor.profileId}`,
+    20,
+    1000 * 60 * 15,
+  );
+  if (!rate.allowed) {
+    throw new PayoutServiceError(
+      `Too many bank account lookups. Please try again in ${Math.ceil(rate.retryAfterSeconds / 60)} minute(s).`,
+      429,
+      'RATE_LIMITED',
+    );
+  }
+
+  const bankCode = input.bankCode.trim();
+  const accountNumber = input.accountNumber.trim().replace(/\s+/g, '');
+
+  if (!/^\d{3,6}$/.test(bankCode)) {
+    throw new PayoutServiceError(
+      'Select a valid Nigerian bank before verifying the account number.',
+      400,
+      'INVALID_BANK_CODE',
+    );
+  }
+  if (!/^\d{10}$/.test(accountNumber)) {
+    throw new PayoutServiceError(
+      'Enter a valid 10-digit Nigerian bank account number (NUBAN).',
+      400,
+      'INVALID_ACCOUNT_NUMBER',
+    );
+  }
+
+  const provider = getExternalPayoutProvider();
+  if (!provider.isConfigured()) {
+    throw new PayoutServiceError(
+      'Automated bank account verification is currently unavailable on this server. You can enter the beneficiary account name manually.',
+      503,
+      'BANK_VERIFICATION_UNAVAILABLE',
+    );
+  }
+
+  try {
+    const resolved = await provider.resolveBankAccount({
+      bankCode,
+      accountNumber,
+      currency: 'NGN',
+    });
+    const fallbackBankName =
+      FALLBACK_NIGERIAN_BANKS.find((b) => b.code === bankCode)?.name ??
+      input.bankName ??
+      'Nigerian Bank';
+    return {
+      bankCode: resolved.bankCode,
+      bankName: resolved.bankName || fallbackBankName,
+      accountNumber,
+      accountNumberMasked: maskIdentityNumber(accountNumber),
+      accountName: resolved.accountName,
+      providerMode: resolved.providerMode,
+    };
+  } catch (error) {
+    if (error instanceof PayoutProviderError) {
+      throw new PayoutServiceError(error.message, error.statusCode, error.code);
+    }
+    throw error;
+  }
+}
+
 export async function listAdminPayoutsOverview(
   actor: AdminActor,
 ): Promise<AdminPayoutsOverviewDTO> {
@@ -448,7 +589,10 @@ export async function listAdminPayoutsOverview(
       if (migrationRequired) {
         eligibleForPayout = false;
         ineligibilityReason = 'Migration 0004 required before payout initiation';
-      } else if (allocStatus !== 'completed') {
+      } else if (
+        allocStatus !== 'completed' &&
+        allocStatus !== 'partially_completed'
+      ) {
         eligibleForPayout = false;
         ineligibilityReason = `Allocation status is ${allocStatus}`;
       } else if (res.status === 'paid') {
@@ -601,7 +745,11 @@ export async function verifyBeneficiaryForPayout(
       .where(eq(allocationExecutions.id, reservation.allocationExecutionId))
       .limit(1);
 
-    if (!execution || execution.status !== 'completed') {
+    if (
+      !execution ||
+      (execution.status !== 'completed' &&
+        execution.status !== 'partially_completed')
+    ) {
       throw new PayoutServiceError(
         'Cannot pay out a reservation whose salary allocation execution is not completed.',
         409,
@@ -1200,7 +1348,11 @@ export async function initiateBeneficiaryPayout(
         .where(eq(allocationExecutions.id, reservation.allocationExecutionId))
         .limit(1);
 
-      if (!execution || execution.status !== 'completed') {
+      if (
+        !execution ||
+        (execution.status !== 'completed' &&
+          execution.status !== 'partially_completed')
+      ) {
         throw new PayoutServiceError(
           'Allocation execution must be completed before initiating an external payout.',
           409,
@@ -1418,6 +1570,7 @@ export async function initiateBeneficiaryPayout(
         'PAYOUT_RELOAD_FAILED',
       );
     }
+    notifyPayoutOutcomeSafe(updatedDto);
     return updatedDto;
   } catch (error) {
     if (error instanceof PayoutServiceError) {
@@ -1600,7 +1753,36 @@ export async function reconcileBeneficiaryPayout(
       'PAYOUT_RELOAD_FAILED',
     );
   }
+  notifyPayoutOutcomeSafe(updatedDto);
   return updatedDto;
+}
+
+function notifyPayoutOutcomeSafe(payout: AdminBeneficiaryPayoutDTO): void {
+  const formatted = (payout.amountMinor / 100).toLocaleString('en-NG', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (payout.status === 'succeeded') {
+    void notifyCustomerByProfileId({
+      profileId: payout.profileId,
+      preferenceKey: 'disbursementReceipts',
+      kind: 'disbursement_receipt',
+      subject: `PaySplit beneficiary payout settled: ${payout.currency} ${formatted}`,
+      text: `Your beneficiary payout of ${payout.currency} ${formatted} to ${payout.verifiedAccountName} (${payout.verifiedBankName} ${payout.verifiedAccountNumberMasked}) has settled (Ref: ${payout.operationReference}).`,
+    });
+  } else if (
+    payout.status === 'failed' ||
+    payout.status === 'reversed' ||
+    payout.status === 'rejected'
+  ) {
+    void notifyCustomerByProfileId({
+      profileId: payout.profileId,
+      preferenceKey: 'failedTransferAlerts',
+      kind: 'failed_transfer_alert',
+      subject: `PaySplit transfer alert: payout to ${payout.verifiedAccountName} ${payout.status}`,
+      text: `A beneficiary payout of ${payout.currency} ${formatted} to ${payout.verifiedAccountName} (${payout.verifiedBankName}) was marked ${payout.status}.${payout.failureReason ? ` Reason: ${payout.failureReason}` : ''} Your reserved funds remain safely tracked in PaySplit.`,
+    });
+  }
 }
 
 // ============================================================================

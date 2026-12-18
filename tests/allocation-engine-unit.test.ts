@@ -48,7 +48,7 @@ function assertConservationInvariant(
 }
 
 describe('Batch 3A Unit Suite — Provider-Independent Salary Allocation Engine & Money Parser', () => {
-  it('enforces full-rule atomicity: when a higher-priority rule cannot be funded, lower-priority rules are stopped even if they would fit', () => {
+  it('enforces FR-19 skip_and_continue: skips unfundable higher-priority rules without partial fulfillment and continues evaluating subsequent lower-priority rules', () => {
     const rules: AllocationRuleInput[] = [
       {
         id: 'r-1',
@@ -70,7 +70,7 @@ describe('Batch 3A Unit Suite — Provider-Independent Salary Allocation Engine 
         walletId: null,
         beneficiaryId: 'b-mom',
         allocationMethod: 'fixed',
-        allocationValue: 25_000_000, // ₦250,000 (exceeds remaining ₦200,000)
+        allocationValue: 25_000_000, // ₦250,000 (exceeds remaining ₦200,000 -> skipped without partial fulfillment)
         status: 'active',
         createdAt: '2026-01-02T00:00:00Z',
       },
@@ -82,7 +82,7 @@ describe('Batch 3A Unit Suite — Provider-Independent Salary Allocation Engine 
         walletId: 'w-save',
         beneficiaryId: null,
         allocationMethod: 'fixed',
-        allocationValue: 5_000_000, // ₦50,000 (would fit in ₦200,000, MUST NOT jump ahead of r-2!)
+        allocationValue: 5_000_000, // ₦50,000 (fits in remaining ₦200,000 -> funded under FR-19!)
         status: 'active',
         createdAt: '2026-01-03T00:00:00Z',
       },
@@ -96,16 +96,16 @@ describe('Batch 3A Unit Suite — Provider-Independent Salary Allocation Engine 
     });
 
     assertConservationInvariant(res);
-    expect(res.shortfallPolicy).toBe('full_rule_atomic_stop');
+    expect(res.shortfallPolicy).toBe('skip_and_continue');
     expect(res.summary.totalRequestedCommitmentsMinor).toBe(60_000_000);
     expect(res.summary.isOvercommitted).toBe(true);
     expect(res.summary.overcommitmentMinor).toBe(10_000_000);
     expect(res.summary.shortfallTriggered).toBe(true);
     expect(res.summary.shortfallRuleId).toBe('r-2');
     expect(res.summary.shortfallAmountMinor).toBe(5_000_000); // ₦250k - ₦200k = ₦50k
-    expect(res.summary.totalAllocatedToWalletsMinor).toBe(30_000_000);
+    expect(res.summary.totalAllocatedToWalletsMinor).toBe(35_000_000); // ₦300k + ₦50k
     expect(res.summary.totalPlannedForBeneficiariesMinor).toBe(0);
-    expect(res.summary.unallocatedRemainderMinor).toBe(20_000_000);
+    expect(res.summary.unallocatedRemainderMinor).toBe(15_000_000); // ₦500k - ₦350k
 
     expect(res.evaluations[0]).toMatchObject({
       ruleId: 'r-1',
@@ -129,12 +129,12 @@ describe('Batch 3A Unit Suite — Provider-Independent Salary Allocation Engine 
     });
     expect(res.evaluations[2]).toMatchObject({
       ruleId: 'r-3',
-      outcome: 'skipped',
-      skipReason: 'STOPPED_AFTER_SHORTFALL',
+      outcome: 'allocated',
+      skipReason: null,
       requestedAmountMinor: 5_000_000,
-      allocatedAmountMinor: 0,
+      allocatedAmountMinor: 5_000_000,
       remainingBeforeMinor: 20_000_000,
-      remainingAfterMinor: 20_000_000,
+      remainingAfterMinor: 15_000_000,
       shortfallMinor: 0,
     });
   });

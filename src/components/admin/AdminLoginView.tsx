@@ -299,7 +299,16 @@ export function AdminLoginView({
           </div>
 
           <div>
-            <Label htmlFor="admin-login-password">Password</Label>
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="admin-login-password">Password</Label>
+              <button
+                type="button"
+                onClick={() => onNavigate('/admin/forgot-password')}
+                className="text-xs font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
+              >
+                Forgot password?
+              </button>
+            </div>
             <Input
               id="admin-login-password"
               type="password"

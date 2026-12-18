@@ -26,6 +26,7 @@ export const accountStatusEnum = pgEnum('account_status', [
   'active',
   'restricted',
   'suspended',
+  'closed',
 ]);
 
 export const userRoleEnum = pgEnum('user_role', [
@@ -164,13 +165,14 @@ export const allocationMethodEnum = pgEnum('allocation_method', [
 ]);
 
 export const splitRuleStatusEnum = pgEnum('split_rule_status', [
+  'draft',
   'active',
   'paused',
 ]);
 
 export const allocationExecutionStatusEnum = pgEnum(
   'allocation_execution_status',
-  ['processing', 'completed', 'failed'],
+  ['processing', 'completed', 'partially_completed', 'failed'],
 );
 
 export const beneficiaryReservationStatusEnum = pgEnum(
@@ -191,6 +193,11 @@ export const beneficiaryPayoutStatusEnum = pgEnum(
   ],
 );
 
+export const sandboxFundingRequestStatusEnum = pgEnum(
+  'sandbox_funding_request_status',
+  ['pending', 'approved', 'rejected', 'credited'],
+);
+
 // ============================================================================
 // PostgreSQL RLS Note:
 // Runtime queries execute as non-owner `ai_studio_app_user` (rolbypassrls=false)
@@ -202,12 +209,34 @@ export const beneficiaryPayoutStatusEnum = pgEnum(
 // Provider-agnostic; never stores raw passwords, BVN, NIN, or ID documents.
 // ============================================================================
 
+export interface NotificationPreferencesRecord {
+  salaryArrivalAlerts: boolean;
+  disbursementReceipts: boolean;
+  failedTransferAlerts: boolean;
+  kycStatusUpdates: boolean;
+  monthlySplitSummary: boolean;
+}
+
+export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferencesRecord = {
+  salaryArrivalAlerts: true,
+  disbursementReceipts: true,
+  failedTransferAlerts: true,
+  kycStatusUpdates: true,
+  monthlySplitSummary: true,
+};
+
+export type PortalScope = 'customer' | 'admin';
+
 export const profiles = pgTable(
   'profiles',
   {
     id: uuid('id').defaultRandom().primaryKey(),
     authUserId: text('auth_user_id').notNull().unique(),
-    email: text('email').notNull().unique(),
+    email: text('email').notNull(),
+    portalScope: text('portal_scope')
+      .$type<PortalScope>()
+      .notNull()
+      .default('customer'),
     firstName: text('first_name').notNull(),
     lastName: text('last_name').notNull(),
     countryCode: text('country_code'),
@@ -216,6 +245,11 @@ export const profiles = pgTable(
     accountStatus: accountStatusEnum('account_status')
       .notNull()
       .default('pending_verification'),
+    notificationPreferences: jsonb('notification_preferences')
+      .$type<NotificationPreferencesRecord>()
+      .notNull()
+      .default(DEFAULT_NOTIFICATION_PREFERENCES),
+    closedAt: timestamp('closed_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -223,7 +257,15 @@ export const profiles = pgTable(
       .notNull()
       .defaultNow(),
   },
-  () => [
+  (table) => [
+    uniqueIndex('profiles_email_portal_scope_unique').on(
+      table.email,
+      table.portalScope,
+    ),
+    check(
+      'profiles_portal_scope_valid',
+      sql`${table.portalScope} IN ('customer', 'admin')`,
+    ),
     pgPolicy('profiles_select_own_or_admin', {
       for: 'select',
       to: 'public',
@@ -560,6 +602,10 @@ export const authSessions = pgTable(
     profileId: uuid('profile_id')
       .notNull()
       .references(() => profiles.id, { onDelete: 'cascade' }),
+    portalScope: text('portal_scope')
+      .$type<PortalScope>()
+      .notNull()
+      .default('customer'),
     tokenHash: text('token_hash').notNull().unique(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
@@ -568,7 +614,11 @@ export const authSessions = pgTable(
       .notNull()
       .defaultNow(),
   },
-  () => [
+  (table) => [
+    check(
+      'auth_sessions_portal_scope_valid',
+      sql`${table.portalScope} IN ('customer', 'admin')`,
+    ),
     pgPolicy('auth_sessions_system_only', {
       for: 'all',
       to: 'public',
@@ -585,6 +635,10 @@ export const authTokens = pgTable(
     profileId: uuid('profile_id')
       .notNull()
       .references(() => profiles.id, { onDelete: 'cascade' }),
+    portalScope: text('portal_scope')
+      .$type<PortalScope>()
+      .notNull()
+      .default('customer'),
     type: authTokenTypeEnum('type').notNull(),
     tokenHash: text('token_hash').notNull().unique(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
@@ -593,7 +647,11 @@ export const authTokens = pgTable(
       .notNull()
       .defaultNow(),
   },
-  () => [
+  (table) => [
+    check(
+      'auth_tokens_portal_scope_valid',
+      sql`${table.portalScope} IN ('customer', 'admin')`,
+    ),
     pgPolicy('auth_tokens_system_only', {
       for: 'all',
       to: 'public',
@@ -605,7 +663,7 @@ export const authTokens = pgTable(
 
 // ============================================================================
 // 7. Distributed PostgreSQL Rate Limit Buckets (Serverless-Safe)
-// Survives horizontal scaling & cold starts across Netlify Functions instances.
+// Survives horizontal scaling & cold starts across Vercel serverless instances.
 // ============================================================================
 
 export const rateLimitBuckets = pgTable(
@@ -847,7 +905,7 @@ export interface AllocationExecutionRuleSnapshotRecord {
   destinationName: string;
   allocationMethod: 'fixed' | 'percentage';
   allocationValue: number;
-  ruleStatus: 'active' | 'paused';
+  ruleStatus: 'draft' | 'active' | 'paused';
   createdAt: string;
 }
 
@@ -885,7 +943,8 @@ export interface AllocationExecutionSnapshotRecord {
   inflowProviderRef: string;
   currency: 'NGN';
   inflowNetAmountMinor: number;
-  shortfallPolicy: 'full_rule_atomic_stop';
+  shortfallPolicy: 'skip_and_continue' | 'full_rule_atomic_stop';
+  triggerType?: 'automatic' | 'manual';
   calculatedAt: string;
   rulesSnapshot: AllocationExecutionRuleSnapshotRecord[];
   evaluations: Array<{
@@ -898,7 +957,7 @@ export interface AllocationExecutionSnapshotRecord {
     destinationName: string;
     allocationMethod: 'fixed' | 'percentage';
     allocationValue: number;
-    ruleStatus: 'active' | 'paused';
+    ruleStatus: 'draft' | 'active' | 'paused';
     outcome: 'allocated' | 'skipped';
     skipReason: string | null;
     requestedAmountMinor: number;
@@ -956,6 +1015,10 @@ export const allocationExecutions = pgTable(
     status: allocationExecutionStatusEnum('status')
       .notNull()
       .default('processing'),
+    triggerType: text('trigger_type')
+      .$type<'automatic' | 'manual'>()
+      .notNull()
+      .default('manual'),
     currency: text('currency').notNull().default('NGN'),
     inflowNetAmountMinor: bigint('inflow_net_amount_minor', {
       mode: 'number',
@@ -981,7 +1044,7 @@ export const allocationExecutions = pgTable(
     }).notNull(),
     shortfallPolicy: text('shortfall_policy')
       .notNull()
-      .default('full_rule_atomic_stop'),
+      .default('skip_and_continue'),
     shortfallTriggered: boolean('shortfall_triggered').notNull().default(false),
     shortfallRuleId: uuid('shortfall_rule_id'),
     shortfallAmountMinor: bigint('shortfall_amount_minor', { mode: 'number' })
@@ -1014,6 +1077,10 @@ export const allocationExecutions = pgTable(
       table.createdAt,
     ),
     check(
+      'allocation_exec_trigger_type_valid',
+      sql`${table.triggerType} IN ('automatic', 'manual')`,
+    ),
+    check(
       'allocation_exec_inflow_positive',
       sql`${table.inflowNetAmountMinor} > 0`,
     ),
@@ -1023,7 +1090,7 @@ export const allocationExecutions = pgTable(
     ),
     check(
       'allocation_exec_conservation_check',
-      sql`${table.status} <> 'completed' OR (${table.totalWalletAllocatedMinor} + ${table.totalBeneficiaryReservedMinor} = ${table.totalAllocatedMinor} AND ${table.totalAllocatedMinor} + ${table.unallocatedRemainderMinor} = ${table.inflowNetAmountMinor})`,
+      sql`${table.status}::text NOT IN ('completed', 'partially_completed') OR (${table.totalWalletAllocatedMinor} + ${table.totalBeneficiaryReservedMinor} = ${table.totalAllocatedMinor} AND ${table.totalAllocatedMinor} + ${table.unallocatedRemainderMinor} = ${table.inflowNetAmountMinor})`,
     ),
     pgPolicy('allocation_exec_select_own_or_admin', {
       for: 'select',
@@ -1035,17 +1102,17 @@ export const allocationExecutions = pgTable(
       to: 'public',
       withCheck: sql`(current_setting('app.current_role', true) = 'system_auth')`,
     }),
-    // Completed executions and their historical snapshots are strictly immutable at the DB layer
+    // Completed and partially completed executions and their historical snapshots are strictly immutable at the DB layer
     pgPolicy('allocation_exec_update_system_only', {
       for: 'update',
       to: 'public',
-      using: sql`(current_setting('app.current_role', true) = 'system_auth' AND status <> 'completed')`,
+      using: sql`(current_setting('app.current_role', true) = 'system_auth' AND status::text NOT IN ('completed', 'partially_completed'))`,
       withCheck: sql`(current_setting('app.current_role', true) = 'system_auth')`,
     }),
     pgPolicy('allocation_exec_delete_system_only', {
       for: 'delete',
       to: 'public',
-      using: sql`(current_setting('app.current_role', true) = 'system_auth' AND status <> 'completed')`,
+      using: sql`(current_setting('app.current_role', true) = 'system_auth' AND status::text NOT IN ('completed', 'partially_completed'))`,
     }),
   ],
 );
@@ -1345,6 +1412,7 @@ export const wallets = pgTable(
       .references(() => profiles.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
     category: text('category').notNull().default('Savings'),
+    description: text('description'),
     targetAmountMinor: bigint('target_amount_minor', { mode: 'number' }),
     accentColor: text('accent_color').notNull().default('#2563EB'),
     balanceMinor: bigint('balance_minor', { mode: 'number' })
@@ -1363,6 +1431,10 @@ export const wallets = pgTable(
     check(
       'wallets_target_positive',
       sql`${table.targetAmountMinor} IS NULL OR ${table.targetAmountMinor} > 0`,
+    ),
+    check(
+      'wallets_description_length_check',
+      sql`${table.description} IS NULL OR char_length(${table.description}) <= 200`,
     ),
     pgPolicy('wallets_select_own_or_admin', {
       for: 'select',
@@ -1465,7 +1537,7 @@ export const splitRules = pgTable(
     allocationMethod: allocationMethodEnum('allocation_method').notNull(),
     // Minor units (kobo) when allocationMethod = 'fixed'; basis points (1..10000) when 'percentage'
     allocationValue: bigint('allocation_value', { mode: 'number' }).notNull(),
-    status: splitRuleStatusEnum('status').notNull().default('active'),
+    status: splitRuleStatusEnum('status').notNull().default('draft'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -1474,7 +1546,16 @@ export const splitRules = pgTable(
       .defaultNow(),
   },
   (table) => [
-    check('split_rules_priority_positive', sql`${table.priority} >= 1`),
+    uniqueIndex('split_rules_unique_wallet_idx')
+      .on(table.profileId, table.walletId)
+      .where(sql`${table.walletId} IS NOT NULL`),
+    uniqueIndex('split_rules_unique_beneficiary_idx')
+      .on(table.profileId, table.beneficiaryId)
+      .where(sql`${table.beneficiaryId} IS NOT NULL`),
+    check(
+      'split_rules_priority_range',
+      sql`${table.priority} >= 1 AND ${table.priority} <= 10`,
+    ),
     check(
       'split_rules_allocation_positive',
       sql`${table.allocationValue} > 0`,
@@ -1729,6 +1810,102 @@ export const beneficiaryPayouts = pgTable(
 );
 
 // ============================================================================
+// 19. Customer Sandbox Funding Requests -> Admin Approval Queue
+// Customers request simulated sandbox deposits; admins review & approve/reject.
+// Approval atomically credits via recordAdminSandboxSalaryDepositInTx exactly once.
+// ============================================================================
+
+export const sandboxFundingRequests = pgTable(
+  'sandbox_funding_requests',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    profileId: uuid('profile_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'restrict' }),
+    salaryAccountId: uuid('salary_account_id').references(
+      () => salaryCollectionAccounts.id,
+      { onDelete: 'restrict' },
+    ),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    currency: text('currency').notNull().default('NGN'),
+    reason: text('reason').notNull(),
+    status: sandboxFundingRequestStatusEnum('status')
+      .notNull()
+      .default('pending'),
+    idempotencyReference: text('idempotency_reference').notNull().unique(),
+    reviewedByProfileId: uuid('reviewed_by_profile_id').references(
+      () => profiles.id,
+      { onDelete: 'restrict' },
+    ),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
+    rejectedAt: timestamp('rejected_at', { withTimezone: true }),
+    creditedAt: timestamp('credited_at', { withTimezone: true }),
+    rejectionReason: text('rejection_reason'),
+    inflowId: uuid('inflow_id')
+      .unique()
+      .references(() => salaryInflows.id, { onDelete: 'restrict' }),
+    providerTransactionRef: text('provider_transaction_ref').unique(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('sandbox_funding_requests_profile_created_idx').on(
+      table.profileId,
+      table.createdAt,
+    ),
+    index('sandbox_funding_requests_status_created_idx').on(
+      table.status,
+      table.createdAt,
+    ),
+    check(
+      'sandbox_funding_requests_amount_bounds',
+      sql`${table.amountMinor} > 0 AND ${table.amountMinor} <= 50000000000`,
+    ),
+    check(
+      'sandbox_funding_requests_currency_valid',
+      sql`${table.currency} ~ '^[A-Z]{3}$'`,
+    ),
+    check(
+      'sandbox_funding_requests_reason_non_empty',
+      sql`length(btrim(${table.reason})) >= 3`,
+    ),
+    check(
+      'sandbox_funding_requests_credited_consistency',
+      sql`(${table.status} = 'credited' AND ${table.salaryAccountId} IS NOT NULL AND ${table.inflowId} IS NOT NULL AND ${table.providerTransactionRef} IS NOT NULL AND ${table.creditedAt} IS NOT NULL AND ${table.approvedAt} IS NOT NULL AND ${table.reviewedByProfileId} IS NOT NULL) OR (${table.status} <> 'credited' AND ${table.inflowId} IS NULL AND ${table.providerTransactionRef} IS NULL AND ${table.creditedAt} IS NULL)`,
+    ),
+    check(
+      'sandbox_funding_requests_rejected_consistency',
+      sql`${table.status} <> 'rejected' OR (${table.reviewedByProfileId} IS NOT NULL AND ${table.rejectedAt} IS NOT NULL AND ${table.inflowId} IS NULL)`,
+    ),
+    check(
+      'sandbox_funding_requests_approved_consistency',
+      sql`${table.status} <> 'approved' OR (${table.reviewedByProfileId} IS NOT NULL AND ${table.approvedAt} IS NOT NULL)`,
+    ),
+    pgPolicy('sandbox_funding_requests_select_own_or_admin', {
+      for: 'select',
+      to: 'public',
+      using: sql`(profile_id::text = current_setting('app.current_profile_id', true) OR current_setting('app.current_role', true) IN ('admin', 'super_admin', 'system_auth'))`,
+    }),
+    pgPolicy('sandbox_funding_requests_insert_system_only', {
+      for: 'insert',
+      to: 'public',
+      withCheck: sql`(current_setting('app.current_role', true) = 'system_auth')`,
+    }),
+    pgPolicy('sandbox_funding_requests_update_system_only', {
+      for: 'update',
+      to: 'public',
+      using: sql`(current_setting('app.current_role', true) = 'system_auth' AND status IN ('pending', 'approved'))`,
+      withCheck: sql`(current_setting('app.current_role', true) = 'system_auth')`,
+    }),
+  ],
+);
+
+// ============================================================================
 // Drizzle Relational Definitions
 // ============================================================================
 
@@ -1968,3 +2145,193 @@ export const splitRulesRelations = relations(splitRules, ({ one }) => ({
     references: [beneficiaries.id],
   }),
 }));
+
+export const walletWithdrawals = pgTable(
+  'wallet_withdrawals',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    profileId: uuid('profile_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'restrict' }),
+    walletId: uuid('wallet_id')
+      .notNull()
+      .references(() => wallets.id, { onDelete: 'restrict' }),
+    salaryAccountId: uuid('salary_account_id')
+      .notNull()
+      .references(() => salaryCollectionAccounts.id, { onDelete: 'restrict' }),
+    idempotencyKey: text('idempotency_key').notNull(),
+    payloadHash: text('payload_hash').notNull(),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    feeMinor: bigint('fee_minor', { mode: 'number' }).notNull().default(0),
+    currency: text('currency').notNull().default('NGN'),
+    narration: text('narration').notNull(),
+    reference: text('reference').notNull().unique(),
+    journalGroupId: uuid('journal_group_id')
+      .notNull()
+      .references(() => ledgerJournals.id, { onDelete: 'restrict' }),
+    walletBalanceAfterMinor: bigint('wallet_balance_after_minor', {
+      mode: 'number',
+    }).notNull(),
+    spendableBalanceAfterMinor: bigint('spendable_balance_after_minor', {
+      mode: 'number',
+    }).notNull(),
+    occurredAt: timestamp('occurred_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('wallet_withdrawals_profile_idempotency_uidx').on(
+      table.profileId,
+      table.idempotencyKey,
+    ),
+    index('wallet_withdrawals_wallet_created_idx').on(
+      table.walletId,
+      table.createdAt,
+    ),
+    check('wallet_withdrawals_amount_positive', sql`${table.amountMinor} > 0`),
+    check('wallet_withdrawals_fee_non_negative', sql`${table.feeMinor} >= 0`),
+    check('wallet_withdrawals_currency_valid', sql`${table.currency} = 'NGN'`),
+    check(
+      'wallet_withdrawals_balances_non_negative',
+      sql`${table.walletBalanceAfterMinor} >= 0 AND ${table.spendableBalanceAfterMinor} >= 0`,
+    ),
+    check(
+      'wallet_withdrawals_idempotency_key_non_empty',
+      sql`length(trim(${table.idempotencyKey})) >= 8`,
+    ),
+    pgPolicy('wallet_withdrawals_select_own_or_admin', {
+      for: 'select',
+      to: 'public',
+      using: sql`(profile_id::text = current_setting('app.current_profile_id', true) OR current_setting('app.current_role', true) IN ('admin', 'super_admin', 'system_auth'))`,
+    }),
+    pgPolicy('wallet_withdrawals_insert_system_only', {
+      for: 'insert',
+      to: 'public',
+      withCheck: sql`(current_setting('app.current_role', true) = 'system_auth')`,
+    }),
+  ],
+);
+
+export const sandboxFundingRequestsRelations = relations(
+  sandboxFundingRequests,
+  ({ one }) => ({
+    profile: one(profiles, {
+      fields: [sandboxFundingRequests.profileId],
+      references: [profiles.id],
+    }),
+    salaryAccount: one(salaryCollectionAccounts, {
+      fields: [sandboxFundingRequests.salaryAccountId],
+      references: [salaryCollectionAccounts.id],
+    }),
+    reviewedBy: one(profiles, {
+      fields: [sandboxFundingRequests.reviewedByProfileId],
+      references: [profiles.id],
+    }),
+    inflow: one(salaryInflows, {
+      fields: [sandboxFundingRequests.inflowId],
+      references: [salaryInflows.id],
+    }),
+  }),
+);
+
+export const walletWithdrawalsRelations = relations(
+  walletWithdrawals,
+  ({ one }) => ({
+    profile: one(profiles, {
+      fields: [walletWithdrawals.profileId],
+      references: [profiles.id],
+    }),
+    wallet: one(wallets, {
+      fields: [walletWithdrawals.walletId],
+      references: [wallets.id],
+    }),
+    salaryAccount: one(salaryCollectionAccounts, {
+      fields: [walletWithdrawals.salaryAccountId],
+      references: [salaryCollectionAccounts.id],
+    }),
+    journal: one(ledgerJournals, {
+      fields: [walletWithdrawals.journalGroupId],
+      references: [ledgerJournals.id],
+    }),
+  }),
+);
+
+// ============================================================================
+// 19. Notification Deliveries (Batch 3 FR-24 Audit & Duplicate-Send Prevention)
+// ============================================================================
+
+export const notificationDeliveries = pgTable(
+  'notification_deliveries',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    profileId: uuid('profile_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    notificationType: text('notification_type').notNull(),
+    reportingPeriod: text('reporting_period'),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    recipientEmail: text('recipient_email').notNull(),
+    subject: text('subject').notNull(),
+    status: text('status')
+      .$type<'sent' | 'failed' | 'skipped_disabled'>()
+      .notNull(),
+    attemptCount: integer('attempt_count').notNull().default(1),
+    providerMessageId: text('provider_message_id'),
+    failureReason: text('failure_reason'),
+    sentAt: timestamp('sent_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('notification_deliveries_profile_created_idx').on(
+      table.profileId,
+      table.createdAt,
+    ),
+    index('notification_deliveries_type_period_idx').on(
+      table.notificationType,
+      table.reportingPeriod,
+    ),
+    check(
+      'notification_deliveries_status_valid',
+      sql`${table.status} IN ('sent', 'failed', 'skipped_disabled')`,
+    ),
+    check(
+      'notification_deliveries_attempt_positive',
+      sql`${table.attemptCount} >= 1`,
+    ),
+    pgPolicy('notification_deliveries_select_own_or_admin', {
+      for: 'select',
+      to: 'public',
+      using: sql`(profile_id::text = current_setting('app.current_profile_id', true) OR current_setting('app.current_role', true) IN ('admin', 'super_admin', 'system_auth'))`,
+    }),
+    pgPolicy('notification_deliveries_insert_system_only', {
+      for: 'insert',
+      to: 'public',
+      withCheck: sql`(current_setting('app.current_role', true) = 'system_auth')`,
+    }),
+    pgPolicy('notification_deliveries_update_system_only', {
+      for: 'update',
+      to: 'public',
+      using: sql`(current_setting('app.current_role', true) = 'system_auth')`,
+      withCheck: sql`(current_setting('app.current_role', true) = 'system_auth')`,
+    }),
+  ],
+);
+
+export const notificationDeliveriesRelations = relations(
+  notificationDeliveries,
+  ({ one }) => ({
+    profile: one(profiles, {
+      fields: [notificationDeliveries.profileId],
+      references: [profiles.id],
+    }),
+  }),
+);
+

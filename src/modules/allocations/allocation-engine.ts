@@ -17,11 +17,11 @@ import type {
  * - Pure, deterministic, side-effect-free (no DB, no HTTP, no provider calls).
  * - All monetary math uses integer minor units (kobo) and BigInt for
  *   intermediate multiplication/division — zero floating-point arithmetic.
- * - Full-rule atomicity shortfall policy: rules evaluate strictly in
- *   (priority ASC, createdAt ASC, id ASC) order; if remaining funds cannot fully
- *   satisfy an eligible active rule, that rule is skipped with
- *   `INSUFFICIENT_REMAINING_FUNDS`, lower-priority eligible rules are stopped
- *   (`STOPPED_AFTER_SHORTFALL`), and remaining funds stay unallocated.
+ * - Skip-and-continue shortfall policy (PRD v1.2 FR-19 / §9.2): rules evaluate
+ *   strictly in (priority ASC, createdAt ASC, id ASC) order; if remaining funds
+ *   cannot fully satisfy an eligible active rule, that rule is skipped without
+ *   partial fulfillment (`INSUFFICIENT_REMAINING_FUNDS`), and the engine
+ *   continues evaluating subsequent lower-priority rules against remaining funds.
  * - Percentage rules always calculate against the original confirmed
  *   `netInflowMinor` baseline using `(BigInt(netInflowMinor) * BigInt(bps)) / 10000n`.
  * - Primary conservation invariant:
@@ -30,7 +30,7 @@ import type {
 
 export const SUPPORTED_ALLOCATION_CURRENCY = 'NGN' as const;
 export const MAX_ACTIVE_PERCENTAGE_BPS = 10_000;
-export const SHORTFALL_POLICY = 'full_rule_atomic_stop' as const;
+export const SHORTFALL_POLICY = 'skip_and_continue' as const;
 
 export class AllocationEngineError extends Error {
   constructor(
@@ -76,6 +76,12 @@ export interface AllocationCalculationInput {
   rules: AllocationRuleInput[];
   walletsById: Record<string, AllocationWalletTarget>;
   beneficiariesById: Record<string, AllocationBeneficiaryTarget>;
+  /**
+   * Read-only preview mode may opt into evaluating `draft` rules alongside
+   * `active` rules so pre-KYC and pre-activation users can preview planned splits.
+   * Defaults to `false` so actual executions NEVER execute draft rules.
+   */
+  includeDraftRules?: boolean;
 }
 
 export interface AllocationCalculationSummary {
@@ -164,10 +170,15 @@ export function calculateSalaryAllocation(
 
   const inflowBig = BigInt(input.netInflowMinor);
 
-  // Defensive validation: combined active percentage rules cannot exceed 10,000 basis points (100%)
+  const includeDraftRules = input.includeDraftRules === true;
+
+  // Defensive validation: combined active (and previewed draft) percentage rules cannot exceed 10,000 basis points (100%)
   let activePercentageBpsSum = 0n;
   for (const rule of input.rules) {
-    if (rule.status === 'active' && rule.allocationMethod === 'percentage') {
+    const countsForPercentageCap =
+      rule.status === 'active' ||
+      (includeDraftRules && rule.status === 'draft');
+    if (countsForPercentageCap && rule.allocationMethod === 'percentage') {
       if (
         Number.isSafeInteger(rule.allocationValue) &&
         rule.allocationValue > 0
@@ -263,8 +274,16 @@ export function calculateSalaryAllocation(
       });
     };
 
-    // 1. Paused rules are skipped cleanly without consuming funds or triggering shortfall
-    if (rule.status !== 'active') {
+    // 1. Draft (when not previewing) and paused rules are skipped cleanly without consuming funds or triggering shortfall
+    if (rule.status === 'draft' && !includeDraftRules) {
+      pushSkipped({
+        skipReason: 'RULE_DRAFT',
+        requestedBig: 0n,
+        shortfallBig: 0n,
+      });
+      continue;
+    }
+    if (rule.status === 'paused') {
       pushSkipped({
         skipReason: 'RULE_PAUSED',
         requestedBig: 0n,
@@ -357,25 +376,20 @@ export function calculateSalaryAllocation(
       continue;
     }
 
-    // 5. Full-rule atomicity: STOP allocating any lower-priority rule after a shortfall
-    if (shortfallTriggered) {
-      pushSkipped({
-        skipReason: 'STOPPED_AFTER_SHORTFALL',
-        requestedBig,
-        shortfallBig: requestedBig > remainingBig ? requestedBig - remainingBig : 0n,
-      });
-      continue;
-    }
-
-    // 6. Check if remaining funds can fully satisfy this rule
+    // 5. Full-rule atomicity with skip-and-continue (PRD v1.2 FR-19):
+    //    If remaining funds cannot cover this rule's full requested amount, skip it
+    //    without partial fulfillment and continue evaluating subsequent rules.
     if (requestedBig > remainingBig) {
-      shortfallTriggered = true;
-      shortfallRuleId = rule.id;
-      shortfallAmountBig = requestedBig - remainingBig;
+      const ruleShortfallBig = requestedBig - remainingBig;
+      if (!shortfallTriggered) {
+        shortfallTriggered = true;
+        shortfallRuleId = rule.id;
+        shortfallAmountBig = ruleShortfallBig;
+      }
       pushSkipped({
         skipReason: 'INSUFFICIENT_REMAINING_FUNDS',
         requestedBig,
-        shortfallBig: shortfallAmountBig,
+        shortfallBig: ruleShortfallBig,
       });
       continue;
     }
@@ -540,4 +554,36 @@ export function calculateSalaryAllocation(
     plannedBeneficiaryPayouts,
     partitionSlices,
   };
+}
+
+/**
+ * Determines the overall execution status from rule evaluations (PRD v1.2 FR-19):
+ * - Intentionally paused rules (`RULE_PAUSED`) are excluded from applicable rules.
+ * - `completed`: zero applicable rules, OR every applicable rule was allocated.
+ * - `partially_completed`: at least one applicable rule was allocated AND at
+ *   least one applicable rule was skipped (e.g. insufficient remaining funds,
+ *   archived wallet, paused beneficiary, etc.).
+ * - `failed`: one or more applicable active rules existed and ZERO succeeded.
+ */
+export function determineAllocationExecutionStatus(
+  evaluations: AllocationRuleEvaluationDTO[],
+): 'completed' | 'partially_completed' | 'failed' {
+  const applicable = evaluations.filter(
+    (ev) => ev.skipReason !== 'RULE_PAUSED' && ev.skipReason !== 'RULE_DRAFT',
+  );
+  if (applicable.length === 0) {
+    return 'completed';
+  }
+  const allocatedCount = applicable.filter(
+    (ev) => ev.outcome === 'allocated',
+  ).length;
+  const skippedApplicableCount = applicable.length - allocatedCount;
+
+  if (allocatedCount === 0) {
+    return 'failed';
+  }
+  if (skippedApplicableCount > 0) {
+    return 'partially_completed';
+  }
+  return 'completed';
 }

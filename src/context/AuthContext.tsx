@@ -47,10 +47,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signInWithGoogleAccount = React.useCallback(
     async (adminPortal = false) => {
       const credential = await signInWithGoogle();
-      const idToken = await credential.user.getIdToken();
-      const synced = await authApi.syncFirebase(idToken, adminPortal);
-      setAuthContext(synced.data);
-      return synced.data;
+      try {
+        const idToken = await credential.user.getIdToken();
+        const synced = await authApi.syncFirebase(idToken, adminPortal);
+        setAuthContext(synced.data);
+        return synced.data;
+      } catch (err) {
+        await signOutFirebase().catch(() => {});
+        throw err;
+      }
     },
     [],
   );

@@ -5,11 +5,16 @@ import {
   Bell,
   Building2,
   Calendar,
+  CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Clock,
   Download,
   Eye,
   EyeOff,
+  FlaskConical,
   Lock,
   Play,
   Plus,
@@ -19,20 +24,24 @@ import {
   SlidersHorizontal,
   Split,
   Wallet,
+  XCircle,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import {
   ApiRequestError,
   financeApi,
   salaryAccountApi,
+  sandboxFundingApi,
 } from '../../lib/api-client.ts';
 import type {
   CustomerDashboardSummaryDTO,
+  CustomerSandboxFundingRequestsResponseDTO,
   ExecuteSplitInflowCandidateDTO,
   LedgerTransactionDTO,
   SalaryProfileDTO,
 } from '../../shared/types/domain.ts';
 import {
+  formatDateTime,
   formatNgnFromMinor,
   formatShortDate,
   getGreetingByHour,
@@ -42,6 +51,7 @@ import {
 } from '../../shared/utilities/format.ts';
 import { ExecuteSplitModal } from '../finance/ExecuteSplitModal.tsx';
 import { SalaryAccountModal } from '../finance/SalaryAccountModal.tsx';
+import { SandboxFundingRequestModal } from '../finance/SandboxFundingRequestModal.tsx';
 import { TransactionDetailModal } from '../finance/TransactionDetailModal.tsx';
 import { OnboardingProgressModal } from '../onboarding/OnboardingProgressModal.tsx';
 import { SalarySetupModal } from '../onboarding/SalarySetupModal.tsx';
@@ -71,6 +81,53 @@ interface HeroNotice {
   onAction: () => void;
 }
 
+export function getCustomerSandboxFundingVisibility(input: {
+  loading: boolean;
+  sandboxFunding: CustomerSandboxFundingRequestsResponseDTO | null;
+  sandboxFundingError: string | null;
+}): {
+  hasHistory: boolean;
+  showHeroButton: boolean;
+  showSection: boolean;
+  showRequestAction: boolean;
+  showRequestIneligibility: boolean;
+  showCreditPrerequisiteNotice: boolean;
+} {
+  const sf = input.sandboxFunding;
+  const hasHistory = (sf?.requests.length ?? 0) > 0;
+  const showHeroButton =
+    !input.loading &&
+    Boolean(sf?.sandboxFundingEnabled) &&
+    Boolean(sf?.eligibleToRequest);
+  const showSection =
+    !input.loading &&
+    (Boolean(input.sandboxFundingError) ||
+      Boolean(sf?.sandboxFundingEnabled) ||
+      Boolean(sf?.migrationRequired) ||
+      hasHistory);
+  const showRequestAction = Boolean(
+    sf?.sandboxFundingEnabled && sf?.eligibleToRequest,
+  );
+  const showRequestIneligibility = Boolean(
+    sf && !sf.eligibleToRequest && sf.ineligibilityReason,
+  );
+  const showCreditPrerequisiteNotice = Boolean(
+    sf &&
+      sf.sandboxFundingEnabled &&
+      !sf.canReceiveSimulatedCredit &&
+      sf.creditIneligibilityReason,
+  );
+
+  return {
+    hasHistory,
+    showHeroButton,
+    showSection,
+    showRequestAction,
+    showRequestIneligibility,
+    showCreditPrerequisiteNotice,
+  };
+}
+
 /**
  * Figma-aligned Customer Dashboard (Figma P27 Active State, P45 Pre-Onboarding State, P47 Progress Modal)
  * Displays strictly real PostgreSQL-backed balances, confirmed HePaid inflows,
@@ -81,11 +138,16 @@ export function CustomerDashboardView({
 }: {
   onNavigate: (path: string) => void;
 }) {
-  const { authContext } = useAuth();
+  const { authContext, refreshSession } = useAuth();
   const [summary, setSummary] =
     React.useState<CustomerDashboardSummaryDTO | null>(null);
   const [salaryProfile, setSalaryProfile] =
     React.useState<SalaryProfileDTO | null>(null);
+  const [sandboxFunding, setSandboxFunding] =
+    React.useState<CustomerSandboxFundingRequestsResponseDTO | null>(null);
+  const [sandboxFundingError, setSandboxFundingError] = React.useState<
+    string | null
+  >(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -105,6 +167,9 @@ export function CustomerDashboardView({
   const [accountModalOpen, setAccountModalOpen] = React.useState(false);
   const [progressModalOpen, setProgressModalOpen] = React.useState(false);
   const [salaryModalOpen, setSalaryModalOpen] = React.useState(false);
+  const [sandboxFundingModalOpen, setSandboxFundingModalOpen] =
+    React.useState(false);
+  const [sandboxUtilityOpen, setSandboxUtilityOpen] = React.useState(false);
   const [selectedTx, setSelectedTx] =
     React.useState<LedgerTransactionDTO | null>(null);
   const [createWalletOpen, setCreateWalletOpen] = React.useState(false);
@@ -133,13 +198,29 @@ export function CustomerDashboardView({
   const loadDashboard = React.useCallback(async () => {
     setLoading(true);
     setError(null);
+    setSandboxFundingError(null);
     try {
-      const [sumRes, spRes] = await Promise.all([
+      const [sumRes, spRes, sfOutcome] = await Promise.all([
         financeApi.getDashboardSummary(),
         financeApi.getSalaryProfile().catch(() => null),
+        sandboxFundingApi
+          .listCustomerRequests()
+          .then((res) => ({
+            data: res.data,
+            error: null as string | null,
+          }))
+          .catch((err) => ({
+            data: null,
+            error:
+              err instanceof ApiRequestError
+                ? err.message
+                : 'Unable to load sandbox funding status and request history.',
+          })),
       ]);
       setSummary(sumRes.data);
       if (spRes) setSalaryProfile(spRes.data);
+      setSandboxFunding(sfOutcome.data);
+      setSandboxFundingError(sfOutcome.error);
     } catch (err) {
       setError(
         err instanceof ApiRequestError
@@ -155,11 +236,26 @@ export function CustomerDashboardView({
     void loadDashboard();
   }, [loadDashboard]);
 
+  React.useEffect(() => {
+    if (
+      authContext &&
+      sandboxFunding?.actorRole &&
+      sandboxFunding.actorRole !== authContext.role
+    ) {
+      void refreshSession();
+    }
+  }, [authContext, sandboxFunding?.actorRole, refreshSession]);
+
   if (!authContext) return null;
 
   const { profile, kyc, salaryAccount, financialEligibility } = authContext;
   const kycApproved = kyc.overallStatus === 'APPROVED';
   const accountActive = salaryAccount.status === 'active';
+  const sandboxFundingVisibility = getCustomerSandboxFundingVisibility({
+    loading,
+    sandboxFunding,
+    sandboxFundingError,
+  });
   const setupChecklistIncomplete =
     !loading &&
     summary !== null &&
@@ -170,7 +266,9 @@ export function CustomerDashboardView({
     !kycApproved || !accountActive || setupChecklistIncomplete;
 
   const unexecutedInflows = (summary?.eligibleConfirmedInflows ?? []).filter(
-    (inflow) => inflow.executionStatus !== 'completed',
+    (inflow) =>
+      inflow.executionStatus !== 'completed' &&
+      inflow.executionStatus !== 'partially_completed',
   );
   const pendingReservations = summary?.pendingBeneficiaryReservations ?? [];
 
@@ -660,22 +758,23 @@ export function CustomerDashboardView({
                 : 'Account pending'}
             </span>
             <div className="flex items-center gap-3">
-              {accountActive && (
-                <button
-                  type="button"
-                  disabled={checkingDeposits}
-                  onClick={() => void handleCheckDeposits()}
-                  className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                >
-                  <RefreshCw
-                    className={`h-3 w-3 ${checkingDeposits ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {checkingDeposits ? 'Checking...' : 'Check for Deposits'}
-                  </span>
-                </button>
-              )}
+              {accountActive &&
+                salaryAccount.providerName !== 'sandbox_internal' && (
+                  <button
+                    type="button"
+                    disabled={checkingDeposits}
+                    onClick={() => void handleCheckDeposits()}
+                    className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${checkingDeposits ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {checkingDeposits ? 'Checking...' : 'Check for Deposits'}
+                    </span>
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => setAccountModalOpen(true)}
@@ -1215,6 +1314,278 @@ export function CustomerDashboardView({
         </Surface>
       </section>
 
+      {/* Collapsible Sandbox Testing Utility (Secondary drawer below core dashboard) */}
+      {sandboxFundingVisibility.showSection && (
+        <Surface className="overflow-hidden border-slate-200 dark:border-[#22344D]">
+          <button
+            type="button"
+            onClick={() => setSandboxUtilityOpen((open) => !open)}
+            aria-expanded={sandboxUtilityOpen}
+            className="flex w-full items-center justify-between gap-3 px-6 py-4 text-left hover:bg-slate-50/70 dark:hover:bg-[#132238]/60 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-50 dark:bg-amber-950/55 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70">
+                <FlaskConical className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                    Sandbox Testing Utility
+                  </h2>
+                  <span className="inline-flex items-center rounded-md bg-amber-100 dark:bg-amber-950/70 border border-amber-200 dark:border-amber-800/70 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-200">
+                    Test Environment Only
+                  </span>
+                  {sandboxFundingVisibility.hasHistory && (
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      ({sandboxFunding?.requests.length ?? 0} request
+                      {(sandboxFunding?.requests.length ?? 0) === 1 ? '' : 's'})
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  Request simulated sandbox salary deposits for testing automatic
+                  and manual split workflows.
+                </p>
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+              <span>{sandboxUtilityOpen ? 'Hide' : 'Expand'}</span>
+              {sandboxUtilityOpen ? (
+                <ChevronUp className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-4 w-4" aria-hidden="true" />
+              )}
+            </span>
+          </button>
+
+          {sandboxUtilityOpen && (
+            <div className="border-t border-slate-200 dark:border-[#22344D]">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 bg-slate-50/50 dark:bg-[#0B1424]/60">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
+                  Simulated Pay-In — Not an actual HePaid payment. Requests
+                  require administrator approval before posting to your sandbox
+                  ledger. Active split rules run automatically upon confirmation.
+                </p>
+                {sandboxFundingVisibility.showRequestAction && (
+                  <Button
+                    size="sm"
+                    onClick={() => setSandboxFundingModalOpen(true)}
+                    className="shrink-0"
+                  >
+                    <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Request Sandbox Funding</span>
+                  </Button>
+                )}
+              </div>
+
+              {sandboxFundingError && (
+                <div className="px-6 py-4">
+                  <AlertBanner
+                    tone="error"
+                    title="Unable to Load Sandbox Funding Status"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <span>{sandboxFundingError}</span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void loadDashboard()}
+                        className="shrink-0"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Retry</span>
+                      </Button>
+                    </div>
+                  </AlertBanner>
+                </div>
+              )}
+
+              {sandboxFunding?.migrationRequired &&
+                sandboxFunding.migrationNotice && (
+                  <div className="px-6 pt-4">
+                    <AlertBanner
+                      tone="warning"
+                      title="Sandbox Funding Setup Pending"
+                    >
+                      {sandboxFunding.migrationNotice}
+                    </AlertBanner>
+                  </div>
+                )}
+
+              {sandboxFundingVisibility.showRequestIneligibility &&
+                !sandboxFunding?.migrationRequired && (
+                  <div className="px-6 pt-4">
+                    <AlertBanner
+                      tone="warning"
+                      title="Sandbox Funding Request Unavailable"
+                    >
+                      <p>{sandboxFunding?.ineligibilityReason}</p>
+                    </AlertBanner>
+                  </div>
+                )}
+
+              {sandboxFundingVisibility.showCreditPrerequisiteNotice &&
+                sandboxFundingVisibility.showRequestAction && (
+                  <div className="px-6 pt-4">
+                    <AlertBanner
+                      tone="info"
+                      title="Pending Prerequisites Before Admin Can Credit"
+                    >
+                      <div className="space-y-2">
+                        <p>
+                          You can submit a sandbox funding request now — it will
+                          be saved as{' '}
+                          <span className="font-semibold">Pending</span> in the
+                          administrator queue. Before an administrator can post
+                          the simulated credit:{' '}
+                          {sandboxFunding?.creditIneligibilityReason}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {sandboxFunding?.creditBlockers.includes(
+                            'kyc_not_approved',
+                          ) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => onNavigate('/onboarding')}
+                            >
+                              Complete KYC Verification
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    </AlertBanner>
+                  </div>
+                )}
+
+              {sandboxFundingVisibility.showRequestAction &&
+                sandboxFunding?.canReceiveSimulatedCredit &&
+                !accountActive && (
+                  <div className="px-6 pt-4">
+                    <AlertBanner
+                      tone="info"
+                      title="Sandbox Test Account Ready for Auto-Activation"
+                    >
+                      Your KYC is approved. You do not need a live HePaid salary
+                      account to test in sandbox — when an administrator
+                      approves your request, PaySplit will automatically
+                      activate an internal Sandbox Test Salary Account and
+                      credit your simulated deposit.
+                    </AlertBanner>
+                  </div>
+                )}
+
+              {sandboxFunding &&
+                (sandboxFunding.requests.length === 0 ? (
+                  <div className="px-6 py-6 text-center">
+                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      No sandbox funding requests yet
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      {sandboxFundingVisibility.showRequestAction
+                        ? 'Submit a sandbox funding request to queue a simulated deposit for administrator review.'
+                        : 'Your submitted sandbox funding request history will appear here.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#22344D] bg-slate-50/70 dark:bg-[#0B1424] font-semibold text-slate-500 dark:text-slate-400">
+                          <th className="py-2.5 px-6">Amount &amp; Reference</th>
+                          <th className="py-2.5 px-4">Reason / Review Notes</th>
+                          <th className="py-2.5 px-4">Requested</th>
+                          <th className="py-2.5 px-6 text-right">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-[#1E304A]">
+                        {sandboxFunding.requests.map((req) => (
+                          <tr
+                            key={req.id}
+                            className="hover:bg-[#EDF6FF]/40 dark:hover:bg-[#15253D] align-top"
+                          >
+                            <td className="py-3 px-6 whitespace-nowrap">
+                              <p className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                                {maskMoney(req.amountMinor)}
+                              </p>
+                              <p className="font-mono text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                {req.providerTransactionRef ??
+                                  req.idempotencyReference}
+                              </p>
+                            </td>
+                            <td className="py-3 px-4 max-w-sm">
+                              <p className="text-slate-800 dark:text-slate-200 break-words">
+                                {req.reason}
+                              </p>
+                              {req.status === 'credited' && (
+                                <p className="mt-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                  {req.simulatedLabel}
+                                </p>
+                              )}
+                              {req.status === 'pending' &&
+                                !req.salaryAccountId && (
+                                  <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                                    Queued before salary account provisioning —
+                                    active sandbox account &amp; approved KYC
+                                    required prior to admin credit.
+                                  </p>
+                                )}
+                              {req.status === 'rejected' &&
+                                req.rejectionReason && (
+                                  <p className="mt-1 text-[11px] text-red-700 dark:text-red-300">
+                                    Admin note: {req.rejectionReason}
+                                  </p>
+                                )}
+                            </td>
+                            <td className="py-3 px-4 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                              {formatDateTime(req.createdAt)}
+                            </td>
+                            <td className="py-3 px-6 text-right whitespace-nowrap">
+                              {req.status === 'credited' ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  <CheckCircle2
+                                    className="h-3 w-3"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Credited</span>
+                                </span>
+                              ) : req.status === 'approved' ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 dark:bg-sky-950/60 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                                  <CheckCircle2
+                                    className="h-3 w-3"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Approved</span>
+                                </span>
+                              ) : req.status === 'rejected' ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-red-50 dark:bg-red-950/55 px-2.5 py-0.5 text-[11px] font-semibold text-red-700 dark:text-red-300">
+                                  <XCircle
+                                    className="h-3 w-3"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Rejected</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 dark:bg-amber-950/55 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                                  <Clock
+                                    className="h-3 w-3"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Pending</span>
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ))}
+            </div>
+          )}
+        </Surface>
+      )}
+
       {/* Modals */}
       <OnboardingProgressModal
         open={progressModalOpen}
@@ -1245,6 +1616,30 @@ export function CustomerDashboardView({
       <TransactionDetailModal
         transaction={selectedTx}
         onClose={() => setSelectedTx(null)}
+      />
+
+      <SandboxFundingRequestModal
+        open={sandboxFundingModalOpen}
+        salaryAccountLabel={
+          salaryAccount.status === 'active' && salaryAccount.accountNumber
+            ? `${maskAccountForDisplay(salaryAccount.accountNumber)}${salaryAccount.bankName ? ` (${salaryAccount.bankName})` : ''}`
+            : null
+        }
+        canReceiveSimulatedCredit={
+          sandboxFunding?.canReceiveSimulatedCredit ?? false
+        }
+        creditIneligibilityReason={
+          sandboxFunding?.creditIneligibilityReason ?? null
+        }
+        onClose={() => setSandboxFundingModalOpen(false)}
+        onSubmitted={(created) => {
+          setDepositNotice({
+            tone: 'success',
+            title: 'Sandbox Funding Request Submitted',
+            message: `Requested ${formatNgnFromMinor(created.amountMinor)} (${created.idempotencyReference}). Your request is now pending administrator approval.`,
+          });
+          void loadDashboard();
+        }}
       />
 
       <ExecuteSplitModal

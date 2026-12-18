@@ -365,6 +365,8 @@ async function makeEligibleCustomerWithReservation(
       beneficiaryId,
       allocationMethod: 'fixed',
       allocationAmountOrPercent: beneficiaryAmountMinor / 100,
+      status: 'active',
+      confirmActivation: true,
     });
   expect(ruleRes.status).toBe(201);
 

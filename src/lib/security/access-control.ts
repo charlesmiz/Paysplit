@@ -13,6 +13,10 @@ import type {
  * Access Control Concept 1 & 2: Authorisation Helpers
  * Strict separation between customer and administrator roles.
  */
+export function isCustomerRole(role: UserRole): boolean {
+  return role === 'customer';
+}
+
 export function isAdminRole(role: UserRole): boolean {
   return role === 'admin' || role === 'super_admin';
 }
@@ -138,6 +142,7 @@ export function resolveNextOnboardingStep(
 export function evaluateCustomerRouteAccess(input: {
   isAuthenticated: boolean;
   emailVerified: boolean;
+  role?: UserRole | null;
   requestedPath: string;
 }): { allowed: true } | { allowed: false; redirectTo: string; reason: string } {
   if (!input.isAuthenticated) {
@@ -145,6 +150,14 @@ export function evaluateCustomerRouteAccess(input: {
       allowed: false,
       redirectTo: '/login',
       reason: 'unauthenticated',
+    };
+  }
+
+  if (input.role && !isCustomerRole(input.role)) {
+    return {
+      allowed: false,
+      redirectTo: '/admin/dashboard',
+      reason: 'admin_not_allowed_in_customer_portal',
     };
   }
 
@@ -158,3 +171,65 @@ export function evaluateCustomerRouteAccess(input: {
 
   return { allowed: true };
 }
+
+/**
+ * Determines route access for dedicated administrator portal paths (/admin, /admin/login, /admin/dashboard).
+ * - Unauthenticated visitors to /admin or /admin/dashboard redirect to /admin/login.
+ * - Authenticated customers are strictly denied access to /admin/dashboard.
+ * - Authenticated admins/super_admins are allowed into /admin/dashboard and redirected there from /admin or /admin/login.
+ */
+export function evaluateAdminRouteAccess(input: {
+  isAuthenticated: boolean;
+  role: UserRole | null;
+  requestedPath: string;
+}):
+  | { allowed: true }
+  | { allowed: false; action: 'redirect'; redirectTo: string; reason: string }
+  | { allowed: false; action: 'forbidden'; reason: string } {
+  const isAdmin = Boolean(
+    input.isAuthenticated && input.role && canAccessAdminArea(input.role),
+  );
+
+  if (input.requestedPath === '/admin' || input.requestedPath === '/admin/') {
+    return {
+      allowed: false,
+      action: 'redirect',
+      redirectTo: isAdmin ? '/admin/dashboard' : '/admin/login',
+      reason: isAdmin ? 'admin_root_redirect' : 'unauthenticated',
+    };
+  }
+
+  if (input.requestedPath === '/admin/login') {
+    if (isAdmin) {
+      return {
+        allowed: false,
+        action: 'redirect',
+        redirectTo: '/admin/dashboard',
+        reason: 'already_authenticated_admin',
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (input.requestedPath === '/admin/dashboard') {
+    if (!input.isAuthenticated) {
+      return {
+        allowed: false,
+        action: 'redirect',
+        redirectTo: '/admin/login',
+        reason: 'unauthenticated',
+      };
+    }
+    if (!isAdmin) {
+      return {
+        allowed: false,
+        action: 'forbidden',
+        reason: 'forbidden_customer',
+      };
+    }
+    return { allowed: true };
+  }
+
+  return { allowed: true };
+}
+

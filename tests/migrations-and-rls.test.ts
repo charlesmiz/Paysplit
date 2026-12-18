@@ -62,7 +62,7 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
     await pg.close();
   });
 
-  it('applies 0000 + 0001 + 0002 + 0003 + 0004 migrations cleanly on a fresh PostgreSQL database with all 23 tables and RLS enabled', async () => {
+  it('applies 0000 -> 0011 migrations cleanly on a fresh PostgreSQL database with all 26 tables and RLS enabled', async () => {
     const tables = await pg.query<{ tablename: string; rowsecurity: boolean }>(`
       SELECT tablename, rowsecurity
       FROM pg_tables
@@ -84,6 +84,7 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
       'ledger_accounts',
       'ledger_journals',
       'ledger_transactions',
+      'notification_deliveries',
       'onboarding_progress',
       'payment_webhook_events',
       'profiles',
@@ -91,8 +92,10 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
       'salary_collection_accounts',
       'salary_inflows',
       'salary_profiles',
+      'sandbox_funding_requests',
       'split_rules',
       'user_roles',
+      'wallet_withdrawals',
       'wallets',
     ];
 
@@ -127,17 +130,30 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
       'ledger_tx_amount_positive',
       'ledger_tx_currency_valid',
       'ledger_tx_owner_scope_consistency',
+      'notification_deliveries_attempt_positive',
+      'notification_deliveries_status_valid',
+      'wallet_withdrawals_amount_positive',
+      'wallet_withdrawals_fee_non_negative',
+      'wallet_withdrawals_currency_valid',
+      'wallet_withdrawals_balances_non_negative',
       'salary_inflows_amount_positive',
       'salary_inflows_fee_non_negative',
       'salary_inflows_gross_positive',
       'salary_inflows_net_positive',
       'salary_profiles_expected_non_negative',
       'salary_profiles_payday_range',
+      'sandbox_funding_requests_amount_bounds',
+      'sandbox_funding_requests_approved_consistency',
+      'sandbox_funding_requests_credited_consistency',
+      'sandbox_funding_requests_currency_valid',
+      'sandbox_funding_requests_reason_non_empty',
+      'sandbox_funding_requests_rejected_consistency',
       'split_rules_allocation_positive',
       'split_rules_destination_consistency',
       'split_rules_percentage_cap',
-      'split_rules_priority_positive',
+      'split_rules_priority_range',
       'wallets_balance_non_negative',
+      'wallets_description_length_check',
       'wallets_target_positive',
     ]) {
       expect(names).toContain(requiredCheck);
@@ -197,6 +213,46 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
       ),
     ).rejects.toThrow(/split_rules_destination_consistency/);
 
+    // Migration 0010: Priority outside 1..10 rejected
+    await expect(
+      pg.query(
+        `INSERT INTO split_rules (profile_id, name, priority, destination_type, wallet_id, allocation_method, allocation_value)
+         VALUES ($1, 'Zero Priority', 0, 'wallet', $2, 'fixed', 10000)`,
+        [profileId, walletId],
+      ),
+    ).rejects.toThrow(/split_rules_priority_range/);
+
+    await expect(
+      pg.query(
+        `INSERT INTO split_rules (profile_id, name, priority, destination_type, wallet_id, allocation_method, allocation_value)
+         VALUES ($1, 'Too High Priority', 11, 'wallet', $2, 'fixed', 10000)`,
+        [profileId, walletId],
+      ),
+    ).rejects.toThrow(/split_rules_priority_range/);
+
+    // Migration 0010: Wallet description > 200 chars rejected
+    await expect(
+      pg.query(
+        `INSERT INTO wallets (profile_id, name, description, balance_minor) VALUES ($1, 'Long Desc', $2, 0)`,
+        [profileId, 'x'.repeat(201)],
+      ),
+    ).rejects.toThrow(/wallets_description_length_check/);
+
+    // Migration 0010: Draft split_rule_status and closed account_status enum values permitted
+    const draftRuleRes = await pg.query<{ status: string }>(
+      `INSERT INTO split_rules (profile_id, name, priority, destination_type, wallet_id, allocation_method, allocation_value, status)
+       VALUES ($1, 'Draft Check Rule', 10, 'wallet', $2, 'fixed', 5000, 'draft') RETURNING status`,
+      [profileId, walletId],
+    );
+    expect(draftRuleRes.rows[0]?.status).toBe('draft');
+    await pg.query(`DELETE FROM split_rules WHERE profile_id = $1`, [profileId]);
+
+    const closedProfileRes = await pg.query<{ account_status: string }>(
+      `INSERT INTO profiles (auth_user_id, email, first_name, last_name, account_status, closed_at)
+       VALUES ('auth-closed-chk', 'closed-chk@paysplit.test', 'Closed', 'User', 'closed', NOW()) RETURNING account_status`,
+    );
+    expect(closedProfileRes.rows[0]?.account_status).toBe('closed');
+
     // Invalid payday > 31 rejected
     await expect(
       pg.query(
@@ -225,6 +281,47 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
         [profileId, acctRes.rows[0]!.id, inflowRes.rows[0]!.id],
       ),
     ).rejects.toThrow(/allocation_exec_conservation_check/);
+
+    // Migration 0006 & 0007: Sandbox funding request CHECK constraints (non-positive amount, nullable pending salary_account_id, credited requires inflow + salary_account_id)
+    await expect(
+      pg.query(
+        `INSERT INTO sandbox_funding_requests (
+           profile_id, salary_account_id, amount_minor, currency, reason, status, idempotency_reference
+         ) VALUES ($1, $2, 0, 'NGN', 'Zero amount test', 'pending', 'REQ-CHK-ZERO')`,
+        [profileId, acctRes.rows[0]!.id],
+      ),
+    ).rejects.toThrow(/sandbox_funding_requests_amount_bounds/);
+
+    await expect(
+      pg.query(
+        `INSERT INTO sandbox_funding_requests (
+           profile_id, salary_account_id, amount_minor, currency, reason, status, idempotency_reference
+         ) VALUES ($1, $2, 50000, 'NGN', 'Credited without inflow test', 'credited', 'REQ-CHK-NOINF')`,
+        [profileId, acctRes.rows[0]!.id],
+      ),
+    ).rejects.toThrow(/sandbox_funding_requests_credited_consistency/);
+
+    // Migration 0007: Pending request with NULL salary_account_id is permitted
+    const nullablePending = await pg.query<{ id: string; salary_account_id: string | null }>(
+      `INSERT INTO sandbox_funding_requests (
+         profile_id, salary_account_id, amount_minor, currency, reason, status, idempotency_reference
+       ) VALUES ($1, NULL, 75000, 'NGN', 'Pending before provisioning', 'pending', 'REQ-CHK-NULLACCT')
+       RETURNING id, salary_account_id`,
+      [profileId],
+    );
+    expect(nullablePending.rows).toHaveLength(1);
+    expect(nullablePending.rows[0]!.salary_account_id).toBeNull();
+
+    // Migration 0007: Credited request with NULL salary_account_id is strictly rejected at DB layer
+    await expect(
+      pg.query(
+        `INSERT INTO sandbox_funding_requests (
+           profile_id, salary_account_id, amount_minor, currency, reason, status, idempotency_reference,
+           reviewed_by_profile_id, reviewed_at, approved_at, credited_at, inflow_id, provider_transaction_ref
+         ) VALUES ($1, NULL, 75000, 'NGN', 'Credited without account', 'credited', 'REQ-CHK-CREDNULL', $1, now(), now(), now(), $2, 'SBOX-CHK-CREDNULL')`,
+        [profileId, inflowRes.rows[0]!.id],
+      ),
+    ).rejects.toThrow(/sandbox_funding_requests_credited_consistency/);
   });
 
   it('enforces RLS for non-superuser runtime role on wallets, ledger_transactions, and salary_collection_accounts', async () => {
@@ -406,6 +503,88 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
       );
       expect(fundedDelete.rows).toHaveLength(0);
     });
+
+    // Migration 0006: RLS on sandbox_funding_requests (owner-only read, no customer direct insert/update/delete, terminal immutability)
+    const pendingReqRes = await pg.query<{ id: string }>(
+      `INSERT INTO sandbox_funding_requests (
+         profile_id, salary_account_id, amount_minor, currency, reason, status, idempotency_reference
+       ) VALUES ($1, $2, 250000, 'NGN', 'RLS pending request', 'pending', 'REQ-RLS-PEND-1')
+       RETURNING id`,
+      [p1, acct1Res.rows[0]!.id],
+    );
+    const pendingReqId = pendingReqRes.rows[0]!.id;
+
+    const rejectedReqRes = await pg.query<{ id: string }>(
+      `INSERT INTO sandbox_funding_requests (
+         profile_id, salary_account_id, amount_minor, currency, reason, status, idempotency_reference,
+         reviewed_by_profile_id, reviewed_at, rejected_at, rejection_reason
+       ) VALUES ($1, $2, 100000, 'NGN', 'RLS rejected request', 'rejected', 'REQ-RLS-REJ-1', $3, now(), now(), 'Not approved')
+       RETURNING id`,
+      [p1, acct1Res.rows[0]!.id, p2],
+    );
+    const rejectedReqId = rejectedReqRes.rows[0]!.id;
+
+    // Customer A can read own requests, CANNOT directly insert, update, or delete
+    await pg.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL ROLE app_runtime_user`);
+      await tx.query(`SELECT set_config('app.current_profile_id', $1, true)`, [p1]);
+      await tx.query(`SELECT set_config('app.current_role', 'customer', true)`);
+
+      const ownReqs = await tx.query<{ id: string }>(
+        `SELECT id FROM sandbox_funding_requests WHERE id = $1`,
+        [pendingReqId],
+      );
+      expect(ownReqs.rows).toHaveLength(1);
+
+      await tx.exec(`SAVEPOINT sp_rls_sfr_insert`);
+      await expect(
+        tx.query(
+          `INSERT INTO sandbox_funding_requests (
+             profile_id, salary_account_id, amount_minor, currency, reason, status, idempotency_reference
+           ) VALUES ($1, $2, 50000, 'NGN', 'Direct bypass', 'pending', 'REQ-RLS-HACK')`,
+          [p1, acct1Res.rows[0]!.id],
+        ),
+      ).rejects.toThrow(/row-level security/);
+      await tx.exec(`ROLLBACK TO SAVEPOINT sp_rls_sfr_insert`);
+
+      const tampered = await tx.query<{ id: string }>(
+        `UPDATE sandbox_funding_requests SET status = 'approved' WHERE id = $1 RETURNING id`,
+        [pendingReqId],
+      );
+      expect(tampered.rows).toHaveLength(0);
+
+      const deleted = await tx.query<{ id: string }>(
+        `DELETE FROM sandbox_funding_requests WHERE id = $1 RETURNING id`,
+        [pendingReqId],
+      );
+      expect(deleted.rows).toHaveLength(0);
+    });
+
+    // Customer B CANNOT read Customer A's funding requests
+    await pg.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL ROLE app_runtime_user`);
+      await tx.query(`SELECT set_config('app.current_profile_id', $1, true)`, [p2]);
+      await tx.query(`SELECT set_config('app.current_role', 'customer', true)`);
+
+      const leaked = await tx.query<{ id: string }>(
+        `SELECT id FROM sandbox_funding_requests WHERE id = $1`,
+        [pendingReqId],
+      );
+      expect(leaked.rows).toHaveLength(0);
+    });
+
+    // Terminal rejected row is immutable even under system_auth
+    await pg.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL ROLE app_runtime_user`);
+      await tx.query(`SELECT set_config('app.current_profile_id', '', true)`);
+      await tx.query(`SELECT set_config('app.current_role', 'system_auth', true)`);
+
+      const mutatedTerminal = await tx.query<{ id: string }>(
+        `UPDATE sandbox_funding_requests SET status = 'pending' WHERE id = $1 RETURNING id`,
+        [rejectedReqId],
+      );
+      expect(mutatedTerminal.rows).toHaveLength(0);
+    });
   });
 
   it('enforces verified TLS on remote TCP hosts and never uses rejectUnauthorized: false', () => {
@@ -497,5 +676,133 @@ describe('Phase 1 — Drizzle SQL Migrations, Constraints, RLS & SSL Hardening',
     } finally {
       await guardedPg.close();
     }
+  });
+
+  it('enforces Migration 0009 portal-scoped email uniqueness (allows same email across customer & admin, rejects same-portal duplicates) and partially_completed enum', async () => {
+    // Same email is allowed across 'customer' and 'admin' portal scopes
+    await pg.query(`
+      INSERT INTO profiles (auth_user_id, email, portal_scope, first_name, last_name)
+      VALUES
+        ('portal-scope-cust-1', 'shared.owner@paysplit.test', 'customer', 'Owner', 'Customer'),
+        ('portal-scope-admin-1', 'shared.owner@paysplit.test', 'admin', 'Owner', 'Admin')
+    `);
+
+    // Duplicate email within the SAME portal scope MUST fail
+    await expect(
+      pg.query(`
+        INSERT INTO profiles (auth_user_id, email, portal_scope, first_name, last_name)
+        VALUES ('portal-scope-cust-dup', 'SHARED.OWNER@paysplit.test', 'customer', 'Dup', 'Customer')
+      `),
+    ).rejects.toThrow();
+
+    await expect(
+      pg.query(`
+        INSERT INTO profiles (auth_user_id, email, portal_scope, first_name, last_name)
+        VALUES ('portal-scope-admin-dup', 'shared.owner@paysplit.test', 'admin', 'Dup', 'Admin')
+      `),
+    ).rejects.toThrow();
+
+    // Enum includes 'partially_completed'
+    const enumVals = await pg.query<{ enumlabel: string }>(`
+      SELECT e.enumlabel
+      FROM pg_enum e
+      JOIN pg_type t ON t.oid = e.enumtypid
+      WHERE t.typname = 'allocation_execution_status'
+      ORDER BY e.enumsortorder
+    `);
+    expect(enumVals.rows.map((r) => r.enumlabel)).toContain(
+      'partially_completed',
+    );
+  });
+
+  it('enforces Migration 0011 notification_deliveries constraints, idempotency uniqueness, and RLS policies', async () => {
+    const pARes = await pg.query<{ id: string }>(`
+      INSERT INTO profiles (auth_user_id, email, first_name, last_name)
+      VALUES ('auth-notif-a', 'notif-a@paysplit.test', 'Notif', 'A')
+      RETURNING id
+    `);
+    const pBRes = await pg.query<{ id: string }>(`
+      INSERT INTO profiles (auth_user_id, email, first_name, last_name)
+      VALUES ('auth-notif-b', 'notif-b@paysplit.test', 'Notif', 'B')
+      RETURNING id
+    `);
+    const pA = pARes.rows[0]!.id;
+    const pB = pBRes.rows[0]!.id;
+
+    // Invalid status rejected
+    await expect(
+      pg.query(
+        `INSERT INTO notification_deliveries (profile_id, notification_type, reporting_period, idempotency_key, recipient_email, subject, status)
+         VALUES ($1, 'monthly_split_summary', '2026-04', 'notif-bad-status', 'notif-a@paysplit.test', 'Summary', 'unknown_status')`,
+        [pA],
+      ),
+    ).rejects.toThrow(/notification_deliveries_status_valid/);
+
+    // Non-positive attempt_count rejected
+    await expect(
+      pg.query(
+        `INSERT INTO notification_deliveries (profile_id, notification_type, reporting_period, idempotency_key, recipient_email, subject, status, attempt_count)
+         VALUES ($1, 'monthly_split_summary', '2026-04', 'notif-bad-attempt', 'notif-a@paysplit.test', 'Summary', 'sent', 0)`,
+        [pA],
+      ),
+    ).rejects.toThrow(/notification_deliveries_attempt_positive/);
+
+    // Valid insert succeeds and duplicate idempotency_key is rejected
+    const ins = await pg.query<{ id: string }>(
+      `INSERT INTO notification_deliveries (profile_id, notification_type, reporting_period, idempotency_key, recipient_email, subject, status, sent_at)
+       VALUES ($1, 'monthly_split_summary', '2026-04', 'monthly_split_summary:rls:2026-04', 'notif-a@paysplit.test', 'Summary April', 'sent', now())
+       RETURNING id`,
+      [pA],
+    );
+    expect(ins.rows).toHaveLength(1);
+
+    await expect(
+      pg.query(
+        `INSERT INTO notification_deliveries (profile_id, notification_type, reporting_period, idempotency_key, recipient_email, subject, status)
+         VALUES ($1, 'monthly_split_summary', '2026-04', 'monthly_split_summary:rls:2026-04', 'notif-a@paysplit.test', 'Dup', 'sent')`,
+        [pA],
+      ),
+    ).rejects.toThrow(/unique|duplicate/i);
+
+    // RLS: Customer A sees own row, cannot insert or update directly; Customer B sees 0 rows
+    await pg.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL ROLE app_runtime_user`);
+      await tx.query(`SELECT set_config('app.current_profile_id', $1, true)`, [pA]);
+      await tx.query(`SELECT set_config('app.current_role', 'customer', true)`);
+
+      const own = await tx.query<{ id: string }>(
+        `SELECT id FROM notification_deliveries WHERE id = $1`,
+        [ins.rows[0]!.id],
+      );
+      expect(own.rows).toHaveLength(1);
+
+      const upd = await tx.query<{ id: string }>(
+        `UPDATE notification_deliveries SET status = 'failed' WHERE id = $1 RETURNING id`,
+        [ins.rows[0]!.id],
+      );
+      expect(upd.rows).toHaveLength(0);
+
+      await tx.exec(`SAVEPOINT sp_notif_ins`);
+      await expect(
+        tx.query(
+          `INSERT INTO notification_deliveries (profile_id, notification_type, reporting_period, idempotency_key, recipient_email, subject, status)
+           VALUES ($1, 'monthly_split_summary', '2026-05', 'cust-bypass', 'notif-a@paysplit.test', 'Hack', 'sent')`,
+          [pA],
+        ),
+      ).rejects.toThrow(/row-level security/);
+      await tx.exec(`ROLLBACK TO SAVEPOINT sp_notif_ins`);
+    });
+
+    await pg.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL ROLE app_runtime_user`);
+      await tx.query(`SELECT set_config('app.current_profile_id', $1, true)`, [pB]);
+      await tx.query(`SELECT set_config('app.current_role', 'customer', true)`);
+
+      const leaked = await tx.query<{ id: string }>(
+        `SELECT id FROM notification_deliveries WHERE id = $1`,
+        [ins.rows[0]!.id],
+      );
+      expect(leaked.rows).toHaveLength(0);
+    });
   });
 });

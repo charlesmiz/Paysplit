@@ -19,11 +19,16 @@ import type {
   ReconciliationTriggerSource,
   UserRole,
 } from '../../shared/types/domain.ts';
+import { tryAutoExecuteSalaryAllocationForInflow } from '../allocations/allocation.service.ts';
+import { notifyCustomerByProfileId } from '../users/users.service.ts';
 import {
   recordConfirmedSalaryCredit,
   validateProviderFeeBreakdown,
 } from './payment-recording.service.ts';
-import { SalaryAccountServiceError } from './salary-account.service.ts';
+import {
+  SANDBOX_INTERNAL_ACCOUNT_PROVIDER,
+  SalaryAccountServiceError,
+} from './salary-account.service.ts';
 import {
   SalaryProviderError,
   type ProviderProductAuthInfo,
@@ -752,6 +757,24 @@ async function reconcileSingleAccountRecord(
         newlyCreditedCount += 1;
         newlyCreditedNetMinor += feeValidation.value.netAmountMinor;
         recordedInflowIds.push(recording.inflowId);
+
+        const formattedAmount = (
+          feeValidation.value.netAmountMinor / 100
+        ).toLocaleString('en-NG', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+        void notifyCustomerByProfileId({
+          profileId: account.profileId,
+          preferenceKey: 'salaryArrivalAlerts',
+          kind: 'salary_received',
+          subject: `PaySplit salary received: ${item.currency.toUpperCase()} ${formattedAmount}`,
+          text: `A confirmed salary credit of ${item.currency.toUpperCase()} ${formattedAmount}${item.payerName ? ` from ${item.payerName}` : ''} was reconciled into your PaySplit salary collection account (Ref: ${providerTransactionRef}).`,
+        });
+        await tryAutoExecuteSalaryAllocationForInflow(
+          account.profileId,
+          recording.inflowId,
+        );
       } else if (recording.outcome === 'duplicate') {
         alreadyRecordedCount += 1;
       } else {
@@ -863,6 +886,14 @@ export async function reconcileSalaryAccountForCustomer(
     );
   }
 
+  if (account.providerName === SANDBOX_INTERNAL_ACCOUNT_PROVIDER) {
+    throw new SalaryAccountServiceError(
+      'Internal Sandbox Test Salary Accounts are funded exclusively via administrator-approved sandbox requests and do not poll HePaid for live transfers.',
+      400,
+      'SANDBOX_INTERNAL_ACCOUNT_NO_POLLING',
+    );
+  }
+
   const provider = getSalaryCollectionProvider();
   return reconcileSingleAccountRecord(account, provider, {
     trigger: 'customer_refresh',
@@ -892,7 +923,7 @@ async function executeBatchReconciliation(
   );
 
   // Load registered active salary accounts in a short DB transaction (then release DB!)
-  const accounts = await withSystemAuthDbContext(async (tx) => {
+  const rawAccounts = await withSystemAuthDbContext(async (tx) => {
     if (options.profileId) {
       return tx
         .select()
@@ -919,13 +950,29 @@ async function executeBatchReconciliation(
       .limit(maxAccounts);
   });
 
-  if (options.profileId && accounts.length === 0) {
+  if (options.profileId && rawAccounts.length === 0) {
     throw new SalaryAccountServiceError(
       'No active salary collection account found for the specified customer profile.',
       404,
       'SALARY_ACCOUNT_NOT_FOUND',
     );
   }
+
+  if (
+    options.profileId &&
+    rawAccounts[0]?.providerName === SANDBOX_INTERNAL_ACCOUNT_PROVIDER
+  ) {
+    throw new SalaryAccountServiceError(
+      'Internal Sandbox Test Salary Accounts do not use HePaid polling reconciliation.',
+      400,
+      'SANDBOX_INTERNAL_ACCOUNT_NO_POLLING',
+    );
+  }
+
+  // Never poll HePaid for PaySplit-internal sandbox test salary accounts.
+  const accounts = rawAccounts.filter(
+    (acct) => acct.providerName !== SANDBOX_INTERNAL_ACCOUNT_PROVIDER,
+  );
 
   const results: AccountReconciliationResultDTO[] = [];
   const errors: Array<{
@@ -1047,8 +1094,8 @@ export async function reconcileSalaryAccountsForAdmin(
 }
 
 /**
- * Server-side scheduled reconciliation entry point ready for Netlify Scheduled
- * Functions or external cron runners once scheduled execution is enabled.
+ * Server-side scheduled reconciliation entry point ready for Vercel Cron
+ * or external cron runners once scheduled execution is enabled.
  */
 export async function reconcileAllActiveSalaryAccountsForScheduler(options?: {
   maxAccounts?: number;

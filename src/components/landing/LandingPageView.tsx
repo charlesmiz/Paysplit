@@ -224,13 +224,6 @@ export function LandingPageView({
             >
               Security
             </a>
-            <button
-              type="button"
-              onClick={() => onNavigate('/admin/login')}
-              className="hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Admin Portal
-            </button>
           </nav>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -553,13 +546,6 @@ export function LandingPageView({
               className="hover:text-white transition-colors cursor-pointer"
             >
               Create Account
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('/admin/login')}
-              className="hover:text-white transition-colors cursor-pointer"
-            >
-              Administrator Portal
             </button>
           </div>
         </div>

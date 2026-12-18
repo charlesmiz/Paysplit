@@ -200,7 +200,7 @@ export function NigerianKycFlow({
   >(null);
 
   // Sandbox Test Credentials Assistant & Recovery state (strictly server-gated)
-  const [sandboxPanelOpen, setSandboxPanelOpen] = React.useState(true);
+  const [sandboxPanelOpen, setSandboxPanelOpen] = React.useState(false);
   const [selectedFixtureId, setSelectedFixtureId] = React.useState<string>('');
   const [useSelectedFixture, setUseSelectedFixture] = React.useState(true);
   const [copiedTestNumber, setCopiedTestNumber] = React.useState(false);

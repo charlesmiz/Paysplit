@@ -15,10 +15,15 @@ import {
 } from '../ui/primitives.tsx';
 
 export function ForgotPasswordView({
+  portalMode = 'customer',
   onNavigate,
 }: {
+  portalMode?: 'customer' | 'admin';
   onNavigate: (path: string) => void;
 }) {
+  const isAdminPortal = portalMode === 'admin';
+  const loginPath = isAdminPortal ? '/admin/login' : '/login';
+
   const [email, setEmail] = React.useState('');
   const [fieldErrors, setFieldErrors] = React.useState<
     Record<string, string[]>
@@ -34,7 +39,10 @@ export function ForgotPasswordView({
     setFormError(null);
     setFieldErrors({});
 
-    const parsed = forgotPasswordSchema.safeParse({ email });
+    const parsed = forgotPasswordSchema.safeParse({
+      email,
+      adminPortal: isAdminPortal,
+    });
     if (!parsed.success) {
       setFieldErrors(extractFieldErrors(parsed.error));
       return;
@@ -42,7 +50,10 @@ export function ForgotPasswordView({
 
     setSubmitting(true);
     try {
-      const response = await authApi.forgotPassword(parsed.data.email);
+      const response = await authApi.forgotPassword(
+        parsed.data.email,
+        isAdminPortal,
+      );
       setSubmittedMessage(response.message);
     } catch (err) {
       if (err instanceof ApiRequestError) {
@@ -58,17 +69,24 @@ export function ForgotPasswordView({
 
   return (
     <AuthShell
-      title="Reset Password"
-      subtitle="Enter the email associated with your PaySplit account to receive a one-time reset link."
+      portalMode={portalMode}
+      title={isAdminPortal ? 'Reset Administrator Password' : 'Reset Password'}
+      subtitle={
+        isAdminPortal
+          ? 'Enter your administrator email address to receive a one-time reset link for the PaySplit Administrator Console. Customer credentials are not affected.'
+          : 'Enter the email associated with your PaySplit customer account to receive a one-time reset link.'
+      }
       onNavigate={onNavigate}
       footer={
         <button
           type="button"
-          onClick={() => onNavigate('/login')}
+          onClick={() => onNavigate(loginPath)}
           className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#0F84D4] hover:text-[#0B6FB5] dark:text-[#55BCFB] dark:hover:text-[#7DD3FC] cursor-pointer"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>Back to sign in</span>
+          <span>
+            {isAdminPortal ? 'Back to admin sign in' : 'Back to sign in'}
+          </span>
         </button>
       }
     >
@@ -90,9 +108,9 @@ export function ForgotPasswordView({
           <Button
             variant="outline"
             className="w-full"
-            onClick={() => onNavigate('/login')}
+            onClick={() => onNavigate(loginPath)}
           >
-            Return to Sign In
+            {isAdminPortal ? 'Return to Admin Sign In' : 'Return to Sign In'}
           </Button>
         </div>
       ) : (
@@ -100,7 +118,9 @@ export function ForgotPasswordView({
           {formError && <AlertBanner tone="error">{formError}</AlertBanner>}
 
           <div>
-            <Label htmlFor="forgot-email">Email Address</Label>
+            <Label htmlFor="forgot-email">
+              {isAdminPortal ? 'Administrator Email Address' : 'Email Address'}
+            </Label>
             <Input
               id="forgot-email"
               name="email"
@@ -109,7 +129,9 @@ export function ForgotPasswordView({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               hasError={Boolean(fieldErrors['email'])}
-              placeholder="name@company.com"
+              placeholder={
+                isAdminPortal ? 'admin@paysplit.ng' : 'name@company.com'
+              }
               className="mt-1.5"
               required
             />
